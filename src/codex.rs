@@ -18,6 +18,9 @@ use std::{
 
 const INTERVAL: i64 = 300;
 const TIMEOUT: Duration = Duration::from_secs(20);
+const INITIAL_RETRY: i64 = 30;
+const RESET_COOLDOWN: Duration = Duration::from_secs(INITIAL_RETRY as u64);
+const RESET_DEBOUNCE: Duration = Duration::from_secs(2);
 
 pub fn cli() -> Option<PathBuf> {
     let executable = |path: &PathBuf| {
@@ -148,8 +151,27 @@ fn query(command: &mut Command, stop: &AtomicBool, timeout: Duration) -> Result<
     result
 }
 
-pub fn run(stop: Arc<AtomicBool>, limits: Arc<Mutex<Limits>>) {
-    let mut retry = 30;
+// One schedule per completed account read. A global reset can bring forward
+// the next read, but cannot delay a personal expiry or bypass a failed read's
+// backoff. Wall time handles sleep; a monotonic clock limits extra requests.
+struct Schedule {
+    scheduled: i64,
+    backing_off: bool,
+    early: Option<Duration>,
+}
+
+impl Schedule {
+    fn due(&mut self, now: i64, elapsed: Duration, requested: bool) -> bool {
+        if requested && !self.backing_off {
+            self.early
+                .get_or_insert((elapsed + RESET_DEBOUNCE).max(RESET_COOLDOWN));
+        }
+        now >= self.scheduled || self.early.is_some_and(|at| elapsed >= at)
+    }
+}
+
+pub fn run(stop: Arc<AtomicBool>, limits: Arc<Mutex<Limits>>, refresh_requested: &AtomicBool) {
+    let mut retry = INITIAL_RETRY;
     let mut warned = false;
     let mut connected = false;
     while !stop.load(Ordering::Relaxed) {
@@ -182,7 +204,7 @@ pub fn run(stop: Arc<AtomicBool>, limits: Arc<Mutex<Limits>>) {
                 eprintln!("Codex weekly limit received.");
                 connected = true;
             }
-            retry = 30;
+            retry = INITIAL_RETRY;
             warned = false;
             INTERVAL
         } else {
@@ -196,8 +218,19 @@ pub fn run(stop: Arc<AtomicBool>, limits: Arc<Mutex<Limits>>) {
             retry = (retry * 2).min(900);
             delay
         };
-        let next = (now.timestamp() + wait).min(reset.unwrap_or(i64::MAX));
-        while !stop.load(Ordering::Relaxed) && Utc::now().timestamp() < next {
+        let completed = Instant::now();
+        let mut schedule = Schedule {
+            scheduled: (now.timestamp() + wait).min(reset.unwrap_or(i64::MAX)),
+            backing_off: warned,
+            early: None,
+        };
+        while !stop.load(Ordering::Relaxed)
+            && !schedule.due(
+                Utc::now().timestamp(),
+                completed.elapsed(),
+                refresh_requested.swap(false, Ordering::Relaxed),
+            )
+        {
             thread::sleep(Duration::from_millis(250));
         }
     }
@@ -210,6 +243,49 @@ mod tests {
     const SECONDARY: &str = include_str!("../tests/fixtures/codex-secondary.json");
     const UNRELATED: &str = include_str!("../tests/fixtures/codex-unrelated.json");
     const OBS: i64 = 1_999_800_000_000;
+
+    #[test]
+    fn global_reset_coalesces_and_observes_account_cooldown() {
+        let mut schedule = Schedule {
+            scheduled: 300,
+            backing_off: false,
+            early: None,
+        };
+        assert!(!schedule.due(1, Duration::from_secs(1), true));
+        assert!(!schedule.due(29, Duration::from_secs(29), true));
+        assert!(schedule.due(30, Duration::from_secs(30), false));
+        // A later event still gets a short delay, with one query for the burst.
+        schedule.early = None;
+        assert!(!schedule.due(100, Duration::from_secs(100), true));
+        assert!(!schedule.due(101, Duration::from_secs(101), true));
+        assert!(schedule.due(102, Duration::from_secs(102), false));
+    }
+
+    #[test]
+    fn reset_never_bypasses_backoff_or_postpones_personal_expiry() {
+        let mut retry = Schedule {
+            scheduled: 900,
+            backing_off: true,
+            early: None,
+        };
+        assert!(!retry.due(100, Duration::from_secs(100), true));
+        assert!(!retry.due(899, Duration::from_secs(899), false));
+        assert!(retry.due(900, Duration::from_secs(900), false));
+        let mut expiry = Schedule {
+            scheduled: 10,
+            backing_off: false,
+            early: None,
+        };
+        assert!(!expiry.due(9, Duration::from_secs(9), true));
+        assert!(expiry.due(10, Duration::from_secs(10), false));
+        let mut normal = Schedule {
+            scheduled: 300,
+            backing_off: false,
+            early: None,
+        };
+        assert!(!normal.due(299, Duration::from_secs(299), false));
+        assert!(normal.due(301, Duration::from_secs(15), false));
+    }
 
     #[test]
     fn selects_only_codex_week() {

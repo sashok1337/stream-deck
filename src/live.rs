@@ -1,6 +1,7 @@
 use crate::{
     claude, codex,
     device::{self, Frame, Latest},
+    forecast,
     model::{Limits, Metrics},
     render::{self, Fonts},
     teams,
@@ -28,6 +29,7 @@ fn dashboard(
     let mut metrics = Metrics::default();
     let mut last = None;
     let mut minute = None;
+    let mut codex = render::CodexKey::default();
     while !stop.load(Ordering::Relaxed) {
         let now = Local::now();
         let wall = SystemTime::now();
@@ -54,7 +56,7 @@ fn dashboard(
             render::clock(&fonts, local)
         };
         let snapshot = *limits.lock().unwrap();
-        let mut keys = render::keys(&fonts, &metrics, snapshot, now.timestamp());
+        let mut keys = render::keys(&fonts, &metrics, snapshot, now.timestamp(), &mut codex);
         let teams = *controller.reading.lock().unwrap();
         keys[4] = render::microphone(&fonts, teams.state, teams.inputs);
         *latest.lock().unwrap() = Arc::new(Frame { keys, clock, teams });
@@ -76,15 +78,26 @@ pub fn run() -> Result<()> {
     let stop = Arc::new(AtomicBool::new(false));
     let signal = stop.clone();
     ctrlc::set_handler(move || signal.store(true, Ordering::Relaxed))?;
-    let limits = Arc::new(Mutex::new(Limits::default()));
+    let cfg = forecast::Config::load()?;
+    let initial = Limits {
+        forecast: if cfg.enabled {
+            forecast::Reading::Missing
+        } else {
+            forecast::Reading::Disabled
+        },
+        ..Limits::default()
+    };
+    let limits = Arc::new(Mutex::new(initial));
+    let refresh_requested = AtomicBool::new(false);
     let (controller, rx) = teams::Controller::new();
     let now = Local::now();
     let latest = Arc::new(Mutex::new(Arc::new(Frame {
         keys: render::keys(
             &fonts,
             &Metrics::default(),
-            Limits::default(),
+            initial,
             now.timestamp(),
+            &mut render::CodexKey::default(),
         ),
         clock: render::clock(&fonts, now.naive_local()),
         teams: teams::Reading::default(),
@@ -95,10 +108,16 @@ pub fn run() -> Result<()> {
             s.spawn(|| dashboard(fonts, latest.clone(), limits.clone(), &stop, &controller));
         let cache = s.spawn(|| claude::monitor(&stop, &limits));
         s.spawn(|| teams::run(&controller, rx, &stop));
-        s.spawn(|| codex::run(stop.clone(), limits.clone()));
+        s.spawn(|| codex::run(stop.clone(), limits.clone(), &refresh_requested));
+        let forecast = cfg
+            .enabled
+            .then(|| s.spawn(|| forecast::run(cfg, &stop, &limits, &refresh_requested)));
         device::run(latest.clone(), &stop, brightness, &controller);
         worker.thread().unpark();
         cache.thread().unpark();
+        if let Some(worker) = forecast {
+            worker.thread().unpark();
+        }
     });
     Ok(())
 }

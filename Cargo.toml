@@ -6,7 +6,7 @@ publish = false
 
 [dependencies]
 anyhow = "1"
-chrono = "0.4"
+chrono = { version = "0.4", features = ["serde"] }
 ctrlc = "3"
 elgato-streamdeck = "0.14"
 fontdue = "0.9"
@@ -20,3 +20,6 @@ portable-pty = "0.9"
 vt100 = "0.16"
 objc2 = "0.6"
 core-foundation-sys = "0.8"
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls-webpki-roots"] }
+tokio = { version = "1", features = ["rt", "time"] }
+httpdate = "1"

@@ -1,4 +1,6 @@
+mod codex;
 mod mic;
+pub use codex::CodexKey;
 pub use mic::icon as microphone;
 mod text;
 use crate::model::{History, Limits, Metrics, SAMPLES, Window, countdown};
@@ -161,7 +163,7 @@ fn claude(fonts: &Fonts, limits: Limits, now: i64) -> RgbImage {
     img
 }
 
-fn codex(fonts: &Fonts, limits: Limits, now: i64) -> RgbImage {
+fn weekly_only(fonts: &Fonts, limits: Limits, now: i64) -> RgbImage {
     let mut img = key([0x11; 3]);
     let bar = Bar::at(limits.codex, now);
     label(
@@ -192,7 +194,13 @@ fn codex(fonts: &Fonts, limits: Limits, now: i64) -> RgbImage {
     img
 }
 
-pub fn keys(fonts: &Fonts, metrics: &Metrics, limits: Limits, now: i64) -> Keys {
+pub fn keys(
+    fonts: &Fonts,
+    metrics: &Metrics,
+    limits: Limits,
+    now: i64,
+    codex: &mut CodexKey,
+) -> Keys {
     let cpu = metrics
         .cpu
         .samples()
@@ -203,7 +211,7 @@ pub fn keys(fonts: &Fonts, metrics: &Metrics, limits: Limits, now: i64) -> Keys 
         meter(fonts, "CPU", &cpu, &metrics.cpu, 22),
         meter(fonts, &ram, &used, &metrics.ram, 17),
         claude(fonts, limits, now),
-        codex(fonts, limits, now),
+        codex.image(fonts, limits, now).clone(),
         key(BLACK),
         key(BLACK),
         key(BLACK),
@@ -292,7 +300,7 @@ mod tests {
             assert_eq!(img[(6, 33)], Rgb(start));
             assert_eq!(img[(89, 33)], Rgb(end));
             assert_eq!(img[(6, 76)], Rgb([0x37, 0x2c, 0x29]));
-            let gray = codex(&FONTS, data, 1000);
+            let gray = weekly_only(&FONTS, data, 1000);
             assert!(gray.pixels().all(|p| p[0] == p[1] && p[1] == p[2]));
         }
     }

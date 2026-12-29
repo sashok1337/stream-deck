@@ -45,6 +45,7 @@ fn fixture() -> (Metrics, Limits, chrono::NaiveDateTime) {
             seven_day: window(92., 963i64),
         },
         codex: window(38., 7560i64),
+        forecast: crate::forecast::Reading::new(84, now * 1000, 600),
     };
     let mut metrics = Metrics::default();
     for value in [
@@ -70,9 +71,20 @@ pub fn export() -> Result<()> {
     let output = Path::new("target/preview");
     std::fs::create_dir_all(output)?;
     let fonts = Fonts::load()?;
-    let (metrics, limits, time) = fixture();
+    let (metrics, mut limits, time) = fixture();
+    let enabled = crate::forecast::Config::load()?.enabled;
+    if !enabled {
+        limits.forecast = crate::forecast::Reading::Disabled;
+    }
+    codex_scenarios(&output.join("codex"), &fonts, time.and_utc().timestamp())?;
     use crate::{audio::State as Inputs, teams::State::*};
-    let mut keys = render::keys(&fonts, &metrics, limits, time.and_utc().timestamp());
+    let mut keys = render::keys(
+        &fonts,
+        &metrics,
+        limits,
+        time.and_utc().timestamp(),
+        &mut render::CodexKey::default(),
+    );
     keys[4] = render::microphone(&fonts, Muted, Inputs::Muted);
     let clock = render::clock(&fonts, time);
     for (i, key) in keys.iter().enumerate() {
@@ -109,8 +121,19 @@ pub fn export() -> Result<()> {
             seven_day: Window::new(0., now + 604800, now * 1000),
         },
         codex: None,
+        forecast: if enabled {
+            crate::forecast::Reading::Missing
+        } else {
+            crate::forecast::Reading::Disabled
+        },
     };
-    let mut keys = render::keys(&fonts, &extremes, extremes_limits, now);
+    let mut keys = render::keys(
+        &fonts,
+        &extremes,
+        extremes_limits,
+        now,
+        &mut render::CodexKey::default(),
+    );
     keys[4] = render::microphone(&fonts, Muted, Inputs::Live);
     composite(&keys, &render::clock(&fonts, midnight)).save(output.join("edge-cases.png"))?;
     let mut strip = RgbImage::from_pixel(520, 112, Rgb([38; 3]));
@@ -146,6 +169,58 @@ pub fn export() -> Result<()> {
     Ok(())
 }
 
+fn codex_scenarios(dir: &Path, fonts: &Fonts, now: i64) -> Result<()> {
+    use crate::forecast::Reading;
+    std::fs::create_dir_all(dir)?;
+    let quota = |used, mins: i64| Window::new(used, now + 60 * mins, now * 1000);
+    let forecast = |value| Reading::new(value, now * 1000, 600);
+    let normal = quota(38., 7560);
+    let cases = [
+        ("01-weekly", normal, forecast(84)),
+        ("02-high-usage", quota(92., 963), forecast(12)),
+        ("03-full", quota(100., 135), forecast(100)),
+        ("04-zero", quota(0., 10080), forecast(0)),
+        ("05-no-forecast", normal, Reading::Missing),
+        ("06-no-account", None, forecast(84)),
+        ("07-unavailable", None, Reading::Missing),
+        (
+            "08-stale",
+            normal,
+            Reading::new(84, (now - 601) * 1000, 600),
+        ),
+        ("09-disabled", normal, Reading::Disabled),
+    ];
+    let mut sheet = RgbImage::from_pixel(320, 320, Rgb([38; 3]));
+    let mut jpeg = sheet.clone();
+    let mut key = render::CodexKey::default();
+    let enlarge = |img: &RgbImage| {
+        imageops::resize(img, img.width() * 4, img.height() * 4, FilterType::Nearest)
+    };
+    for (index, (name, codex, forecast)) in cases.into_iter().enumerate() {
+        let pixels = key.image(
+            fonts,
+            Limits {
+                codex,
+                forecast,
+                ..Default::default()
+            },
+            now,
+        );
+        let proof = device::proof(pixels, false)?;
+        let (x, y) = (8 + (index % 3) as i64 * 104, 8 + (index / 3) as i64 * 104);
+        imageops::replace(&mut sheet, pixels, x, y);
+        imageops::replace(&mut jpeg, &proof, x, y);
+        pixels.save(dir.join(format!("{name}.png")))?;
+        enlarge(pixels).save(dir.join(format!("{name}-4x.png")))?;
+        proof.save(dir.join(format!("{name}-jpeg.png")))?;
+    }
+    sheet.save(dir.join("sheet.png"))?;
+    enlarge(&sheet).save(dir.join("sheet-4x.png"))?;
+    jpeg.save(dir.join("sheet-jpeg.png"))?;
+    enlarge(&jpeg).save(dir.join("sheet-jpeg-4x.png"))?;
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -155,7 +230,13 @@ mod tests {
         let (metrics, limits, time) = fixture();
         assert_eq!(metrics.cpu.samples().back(), Some(&2.));
         assert_eq!(metrics.ram_text(), ("RAM 56%".into(), "20.2 GB".into()));
-        let keys = render::keys(&fonts, &metrics, limits, time.and_utc().timestamp());
+        let keys = render::keys(
+            &fonts,
+            &metrics,
+            limits,
+            time.and_utc().timestamp(),
+            &mut render::CodexKey::default(),
+        );
         let lcd = render::clock(&fonts, time);
         assert!(keys.iter().all(|k| k.dimensions() == (96, 96)));
         assert!(keys[4..].iter().all(|k| k.as_raw().iter().all(|v| *v == 0)));

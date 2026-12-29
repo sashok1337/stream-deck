@@ -3,6 +3,7 @@ mod claude;
 mod claude_probe;
 mod codex;
 mod device;
+mod forecast;
 mod input;
 mod live;
 mod model;

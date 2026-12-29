@@ -21,7 +21,7 @@ Doctor checks the device, apps, CLI and cache without changing them. For daily u
 | 0 | All-core CPU usage | Focus or open Activity Monitor |
 | 1 | RAM in use | Focus or open Activity Monitor |
 | 2 | Claude five-hour and seven-day usage | Focus or open iTerm2 |
-| 3 | Codex seven-day usage | Focus or open Codex desktop (`com.openai.codex`, named ChatGPT on this Mac) |
+| 3 | Codex seven-day usage and 24-hour reset forecast | Focus or open Codex desktop (`com.openai.codex`, named ChatGPT on this Mac) |
 | 4 | All Mac inputs and an optional Teams meeting indicator | Mute or unmute all controllable inputs and sync Teams if available |
 | 5–7 | Black | Inactive |
 
@@ -29,7 +29,7 @@ Graphs show the last 60 one-second samples on a fixed 0–100% scale. CPU needs 
 
 ## Optional usage feeds
 
-Live mode works with either or both feeds missing. Bars show percent **used** and time until reset. `~` marks a reading at least 15 minutes old. `--` means missing or expired. After a reset, the display waits for a new observation.
+Live mode works with missing feeds. Personal usage bars show percent **used** and time until reset. `~` marks a reading at least 15 minutes old. `--` means missing or expired. After a reset, the display waits for a new observation.
 
 **Codex.** Sign in to the Codex CLI with a supported account. Neo looks for `codex` on PATH, then the CLI bundled with ChatGPT.app. To override discovery, run `NEO_CODEX_PATH="/absolute/path with spaces/codex" ./target/release/neo --live`. Neo initializes [Codex app-server](https://developers.openai.com/codex/app-server/) over stdio and calls `account/rateLimits/read` about every five minutes, with retries on failure. The CLI may contact its service. Neo requests no generation.
 
@@ -88,6 +88,29 @@ Keep the other `statusLine` fields and replace only its `command` field with
 Restart Claude Code. Neo picks up [status line](https://code.claude.com/docs/en/statusline) updates automatically.
 
 **Rollback.** Restore the saved `statusLine` entry or remove the newly added field, then restart Claude Code. Optionally delete the installed helper and wrapper under `~/.local/lib/neo/`. Independent CLI polling continues to use the cache.
+
+## Codex reset forecast
+
+The top of key 3 shows **your weekly usage** and scheduled reset countdown. **Reset in 24h** below it is [LunarWerx’s](https://codex.lunarwerx.com/) independent estimate of the chance of an unscheduled global Codex reset in the next 24 hours. An 84% forecast says nothing about your remaining quota. Each section works independently, and pressing the key always opens or focuses Codex.
+
+The first observed global reset establishes a baseline. Each newer reset prompts one extra account check, subject to Codex rate limits. Only confirmed account data changes personal usage. Neo never redeems credits.
+
+**Privacy.** By default, live mode sends an anonymous HTTPS GET to [the LunarWerx forecast endpoint](https://codex.lunarwerx.com/api/v1/forecast) with certificate verification enabled. The service can see your public IP and request timing. Neo sends no usage data, credentials, cookies, account identifiers, conversations or device details. This feature adds no telemetry or macOS permissions.
+
+Set environment variables before launching. For the weekly-only layout with no LunarWerx requests, run `NEO_FORECAST_ENABLED=false ./target/release/neo --live`.
+
+| Variable | Default | Effect |
+|---|---|---|
+| `NEO_FORECAST_ENABLED` | `true` | Accepts `true`, `false`, `1` or `0` |
+| `NEO_FORECAST_REFRESH_INTERVAL_SECONDS` | `300` | Poll interval from 1 to 86,400, raised to 300 if lower |
+| `NEO_FORECAST_STALE_AFTER_SECONDS` | `600` | Maximum age since UTC `generatedAt`, from 1 to 600 |
+| `NEO_FORECAST_REQUEST_TIMEOUT_SECONDS` | `10` | Timeout per request from 1 to 120 |
+
+Use whole seconds. Neo rejects invalid settings. On startup and wake, Neo reuses fresh data or refreshes as soon as allowed. It respects longer [API intervals](https://codex.lunarwerx.com/api) and `Retry-After`, with bounded exponential backoff on failures. Atomic writes preserve the last valid forecast and reset timestamp in `forecast.json` and polling limits in `forecast-schedule.json` across restarts. Both live in `~/Library/Caches/neo/` or `NEO_CACHE_DIR`.
+
+If **Reset in 24h** shows `—`, the forecast is missing or stale. Check connectivity, the Mac’s clock and the cache directory’s write permissions. Neo retries automatically after outages or rate limits. A missing weekly reading instead calls for checking Codex CLI sign-in.
+
+Run `cargo run --locked -- --preview` for nine offline cases in `target/preview/codex/`, including [native size](target/preview/codex/sheet.png), [4× inspection](target/preview/codex/sheet-4x.png) and [JPEG round-trip](target/preview/codex/sheet-jpeg.png) sheets.
 
 ## Microphone and Teams
 

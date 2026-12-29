@@ -49,9 +49,27 @@ pub fn label(
     img: &mut RgbImage,
     font: &Font,
     text: &str,
+    bounds: [u32; 4],
+    color: Color,
+    outline: bool,
+) {
+    aligned(img, font, text, bounds, color, outline, Align::Center)
+}
+
+pub enum Align {
+    Left,
+    Center,
+    Right,
+}
+
+pub fn aligned(
+    img: &mut RgbImage,
+    font: &Font,
+    text: &str,
     [x, y, w, h]: [u32; 4],
     color: Color,
     outline: bool,
+    align: Align,
 ) {
     const EM: f32 = 64.;
     let digit = font.metrics('0', EM).advance_width;
@@ -99,7 +117,12 @@ pub fn label(
     let width = w.min(natural.round() as u32);
     let height = h.min((h as f32 * w as f32 / (natural * 0.80)).round() as u32);
     let mask = imageops::resize(&mask, width, height, FilterType::Lanczos3);
-    let (ox, oy) = (x + (w - width) / 2, y + (h - height) / 2);
+    let ox = x + match align {
+        Align::Left => 0,
+        Align::Center => (w - width) / 2,
+        Align::Right => w - width,
+    };
+    let oy = y + (h - height) / 2;
     if outline {
         for (i, j, Luma([a])) in mask.enumerate_pixels() {
             for (dx, dy) in [(0, 1), (2, 1), (1, 0), (1, 2)] {

@@ -68,6 +68,7 @@ pub struct Claude {
 pub struct Limits {
     pub claude: Claude,
     pub codex: Option<Window>,
+    pub forecast: crate::forecast::Reading,
 }
 
 #[derive(Default)]
