@@ -1,4 +1,5 @@
 use crate::{
+    cache::{self, directory},
     claude_probe,
     model::{Claude, Limits, Period, Window},
 };
@@ -7,11 +8,10 @@ use chrono::Utc;
 use serde::Deserialize;
 use serde_json::Value;
 use std::{
-    env,
-    fs::{DirBuilder, File, TryLockError},
+    fs::TryLockError,
     io::{self, Read},
-    os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt},
-    path::{Path, PathBuf},
+    os::unix::fs::MetadataExt,
+    path::Path,
     sync::{
         Mutex,
         atomic::{AtomicBool, Ordering},
@@ -24,31 +24,6 @@ use tempfile::NamedTempFile;
 const FILE: &str = "claude.json";
 const MAX_CACHE: u64 = 4096;
 const MAX_STATUS: u64 = 1024 * 1024;
-
-fn directory() -> Result<PathBuf> {
-    let path = match env::var_os("NEO_CACHE_DIR") {
-        Some(dir) => PathBuf::from(dir),
-        None => {
-            PathBuf::from(env::var_os("HOME").context("HOME is unset")?).join("Library/Caches/neo")
-        }
-    };
-    ensure!(path.is_absolute(), "cache directory must be absolute");
-    Ok(path)
-}
-
-fn private(path: &Path, is_dir: bool) -> Result<File> {
-    let flags = libc::O_NOFOLLOW | libc::O_NONBLOCK | if is_dir { libc::O_DIRECTORY } else { 0 };
-    let file = File::options().read(true).custom_flags(flags).open(path)?;
-    let meta = file.metadata()?;
-    // SAFETY: geteuid has no preconditions or failure modes.
-    let uid = unsafe { libc::geteuid() };
-    let mode = if is_dir { 0o700 } else { 0o600 };
-    ensure!(
-        meta.uid() == uid && meta.mode() & 0o777 == mode && (is_dir || meta.is_file()),
-        "expected private Claude cache"
-    );
-    Ok(file)
-}
 
 fn bounded(input: impl Read, max: u64) -> Result<Vec<u8>> {
     let mut bytes = Vec::new();
@@ -68,8 +43,8 @@ struct Revision {
 }
 
 fn changed(dir: &Path, previous: &mut Option<Revision>) -> Result<Option<Claude>> {
-    private(dir, true)?;
-    let file = private(&dir.join(FILE), false)?;
+    cache::open_dir(dir)?;
+    let file = cache::open_file(&dir.join(FILE))?;
     let meta = file.metadata()?;
     let revision = Revision {
         device: meta.dev(),
@@ -102,12 +77,12 @@ fn decode(bytes: &[u8]) -> Result<Claude> {
 }
 
 fn load(dir: &Path) -> Result<Claude> {
-    decode(&bounded(private(&dir.join(FILE), false)?, MAX_CACHE)?)
+    decode(&bounded(cache::open_file(&dir.join(FILE))?, MAX_CACHE)?)
 }
 
 pub fn read() -> Result<Claude> {
     let dir = directory()?;
-    private(&dir, true)?;
+    cache::open_dir(&dir)?;
     load(&dir)
 }
 
@@ -144,8 +119,12 @@ fn parse(input: impl Read, observed_ms: i64) -> Result<Claude> {
 }
 
 fn merge(slot: &mut Option<Window>, incoming: Option<Window>, period: Period) {
-    *slot = slot.filter(|w| period.accepts(w));
-    let Some(new) = incoming.filter(|w| period.accepts(w)) else {
+    // Compare against the actual clock. Using the incoming timestamp here
+    // would let a delayed writer displace a more recent observation.
+    let now = Utc::now().timestamp();
+    let valid = |w: &Window| period.accepts(w) && w.observed_by(now);
+    *slot = slot.filter(valid);
+    let Some(new) = incoming.filter(valid) else {
         return;
     };
     // A delayed helper may finish last. For a tie, prefer the later reset
@@ -178,9 +157,8 @@ fn merge_limits(dest: &mut Claude, incoming: Claude) {
 }
 
 fn save(dir: &Path, incoming: Claude) -> Result<()> {
-    DirBuilder::new().recursive(true).mode(0o700).create(dir)?;
     // Lock the directory, since atomic replacement changes the file's inode.
-    let lock = private(dir, true)?;
+    let lock = cache::create_dir(dir)?;
     let start = Instant::now();
     loop {
         match lock.try_lock() {
@@ -229,13 +207,18 @@ fn publish(limits: &Mutex<Limits>, data: Claude) {
     merge_limits(&mut limits.lock().unwrap().claude, data);
 }
 
-pub fn monitor(stop: &AtomicBool, limits: &Mutex<Limits>, cli: &crate::live::CliSlot) {
+pub fn monitor(
+    activity: &crate::live::Activity,
+    limits: &Mutex<Limits>,
+    cli: &crate::live::CliSlot,
+) {
+    let stop = &activity.stop;
     let mut last = None;
     let mut retry_at = None;
     let mut revision = None;
     let cache_dir = directory().ok();
     let mut previous = Utc::now().timestamp();
-    while !stop.load(Ordering::Relaxed) {
+    while activity.wait().is_some() {
         if let Some(dir) = &cache_dir
             && let Ok(Some(data)) = changed(dir, &mut revision)
         {
@@ -252,7 +235,7 @@ pub fn monitor(stop: &AtomicBool, limits: &Mutex<Limits>, cli: &crate::live::Cli
         if last.is_none_or(|t| {
             now < t || now >= next_probe(t, data, retry_at) || (woke && stale && now - t >= 60)
         }) {
-            let Some(result) = cli.run(stop, || {
+            let Some(result) = cli.run(activity, || {
                 last = Some(Utc::now().timestamp());
                 claude_probe::probe(stop)
             }) else {
@@ -424,6 +407,20 @@ mod tests {
             assert_eq!(slot, valid);
             merge(&mut slot, Window::new(93., 30 * 86400, 102_000), period);
             assert_eq!(slot, valid);
+        }
+    }
+
+    #[test]
+    fn corrected_clock_replaces_future_limits_and_rejects_late_future_writers() {
+        let now = Utc::now().timestamp();
+        let future = Window::new(1., now + 3600, (now + 120) * 1000);
+        let fresh = Window::new(2., now + 3500, now * 1000);
+        for period in [Period::Session, Period::Week] {
+            let mut slot = future;
+            merge(&mut slot, fresh, period);
+            assert_eq!(slot, fresh);
+            merge(&mut slot, future, period);
+            assert_eq!(slot, fresh);
         }
     }
 

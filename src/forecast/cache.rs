@@ -1,26 +1,9 @@
-use anyhow::{Context, Result, ensure};
+use anyhow::{Result, ensure};
 use serde::{Serialize, de::DeserializeOwned};
-use std::{
-    env,
-    fs::{DirBuilder, File},
-    io::Read,
-    os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt},
-    path::{Path, PathBuf},
-};
+use std::{fs::File, io::Read, os::unix::fs::OpenOptionsExt, path::Path};
 use tempfile::NamedTempFile;
 
 const MAX_CACHE: u64 = 4096;
-
-pub(super) fn directory() -> Result<PathBuf> {
-    let path = match env::var_os("NEO_CACHE_DIR") {
-        Some(path) => PathBuf::from(path),
-        None => {
-            PathBuf::from(env::var_os("HOME").context("HOME is unset")?).join("Library/Caches/neo")
-        }
-    };
-    ensure!(path.is_absolute(), "NEO_CACHE_DIR must be absolute");
-    Ok(path)
-}
 
 pub(super) struct Guard(File);
 
@@ -35,13 +18,7 @@ impl Drop for Guard {
 // Use a separate lock inode so a slow request can't delay Claude status writes.
 // Each process reloads the persisted deadlines and reset watermark under lock.
 pub(super) fn lock(dir: &Path) -> Result<Guard> {
-    DirBuilder::new().recursive(true).mode(0o700).create(dir)?;
-    let meta = dir.symlink_metadata()?;
-    // SAFETY: geteuid has no preconditions.
-    ensure!(
-        meta.is_dir() && meta.uid() == unsafe { libc::geteuid() } && meta.mode() & 0o077 == 0,
-        "forecast cache must be private"
-    );
+    crate::cache::create_dir(dir)?;
     let file = File::options()
         .create(true)
         .append(true)

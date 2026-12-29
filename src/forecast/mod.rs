@@ -181,15 +181,20 @@ fn poll(
     Ok(schedule.next_ms)
 }
 
-pub fn run(cfg: Config, stop: &AtomicBool, limits: &Mutex<Limits>, reset: &AtomicBool) {
+pub fn run(
+    cfg: Config,
+    activity: &crate::live::Activity,
+    limits: &Mutex<Limits>,
+    reset: &AtomicBool,
+) {
     if !cfg.enabled {
         return;
     }
     let clock = || Utc::now().timestamp_millis();
-    while !stop.load(Ordering::Relaxed) {
-        let result = cache::directory().and_then(|dir| {
+    while activity.wait().is_some() {
+        let result = crate::cache::directory().and_then(|dir| {
             poll(&dir, cfg, limits, reset, clock, || {
-                http::fetch(cfg.timeout, stop)
+                http::fetch(cfg.timeout, &activity.stop)
             })
         });
         let next = match result {
@@ -200,7 +205,7 @@ pub fn run(cfg: Config, stop: &AtomicBool, limits: &Mutex<Limits>, reset: &Atomi
             }
         };
         // Wall-clock comparison catches a deadline crossed during macOS sleep.
-        while !stop.load(Ordering::Relaxed) && clock() < next {
+        while activity.wait().is_some() && clock() < next {
             thread::park_timeout(Duration::from_millis(500));
         }
     }

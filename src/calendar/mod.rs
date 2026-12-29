@@ -128,6 +128,18 @@ pub struct Target {
     meeting: Option<Arc<Meeting>>,
 }
 
+impl Target {
+    pub fn same_action(&self, other: &Self) -> bool {
+        self.enabled == other.enabled
+            && self.epoch == other.epoch
+            && match (&self.meeting, &other.meeting) {
+                (None, None) => true,
+                (Some(a), Some(b)) => Arc::ptr_eq(a, b) || a.same_action(b),
+                _ => false,
+            }
+    }
+}
+
 pub struct Display {
     pub view: View,
     pub target: Target,
@@ -150,6 +162,10 @@ impl Monitor {
             history: Mutex::default(),
             woke: Arc::default(),
         }
+    }
+
+    pub fn disconnect(&self) {
+        self.agenda.lock().unwrap().invalidate();
     }
 
     fn snapshot(&self, stamp: i64) -> std::sync::MutexGuard<'_, Snapshot> {
@@ -225,19 +241,21 @@ impl Monitor {
     }
 
     fn current(&self, target: &Target, stamp: i64) -> bool {
+        let snapshot = self.snapshot(stamp);
+        if target.epoch != snapshot.epoch {
+            return false;
+        }
         let Some(m) = &target.meeting else {
             return true;
         };
-        let snapshot = self.snapshot(stamp);
-        target.epoch == snapshot.epoch
-            && stamp < m.end
+        stamp < m.end
             && matches!(&snapshot.data, Some(Ok(agenda)) if agenda.meetings.iter().any(|entry| {
-                Arc::ptr_eq(entry, m) || (entry.id == m.id && entry.start == m.start
-                    && entry.end == m.end && entry.link == m.link)
+                Arc::ptr_eq(entry, m) || entry.same_action(m)
             }))
     }
 
-    pub fn launch(&self, target: Target, long: bool) {
+    pub fn launch(self: &Arc<Self>, target: Target, long: bool, stop: &Arc<AtomicBool>) {
+        let deadline = links::Deadline::new();
         let Some(cfg) = self.cfg.as_ref().filter(|_| target.enabled) else {
             return;
         };
@@ -256,11 +274,15 @@ impl Monitor {
         if BUSY.swap(true, Ordering::AcqRel) {
             return;
         }
+        let monitor = self.clone();
+        let stop = stop.clone();
         std::thread::spawn(move || {
             let selected = target.meeting.as_deref();
             let link = selected.filter(|_| !long).and_then(|m| m.link.as_ref());
             let date = selected.map(|m| (m.start, m.id.as_str()));
-            if !links::open(link, date, native, &browser) {
+            if !links::open(link, date, native, &browser, deadline, || {
+                !stop.load(Ordering::Relaxed) && monitor.current(&target, Local::now().timestamp())
+            }) {
                 eprintln!(
                     "Calendar action could not be confirmed. Check application availability."
                 );

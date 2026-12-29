@@ -12,10 +12,7 @@ use elgato_streamdeck::{
 };
 use image::RgbImage;
 use std::{
-    sync::{
-        Arc, Mutex,
-        atomic::{AtomicBool, Ordering},
-    },
+    sync::{Arc, Mutex, atomic::Ordering},
     thread,
     time::{Duration, Instant, SystemTime},
 };
@@ -37,6 +34,7 @@ pub fn proof(pixels: &RgbImage, lcd: bool) -> image::ImageResult<RgbImage> {
 }
 
 pub struct Frame {
+    pub session: u64,
     pub sampled: SystemTime,
     pub keys: Keys,
     pub clock: Arc<RgbImage>,
@@ -175,6 +173,8 @@ struct Reports<T> {
     buttons: Buttons,
     meeting: MeetingButton<T>,
     draining: bool,
+    changing_mic: bool,
+    changing_meeting: bool,
 }
 
 impl<T: Clone> Reports<T> {
@@ -183,7 +183,35 @@ impl<T: Clone> Reports<T> {
             buttons: Buttons::default(),
             meeting: MeetingButton::new(),
             draining: true,
+            changing_mic: false,
+            changing_meeting: false,
         }
+    }
+
+    fn disconnect(&mut self) {
+        self.draining = true;
+        self.meeting.cancel();
+    }
+
+    // HID reports have no timestamp. A down edge buffered during a paint
+    // could refer to either tile. Suppress only new edges on changed actions
+    // until an idle read. Keep any target already captured on key-down.
+    fn transition(&mut self, mic: bool, meeting: bool) {
+        self.changing_mic |= mic;
+        self.changing_meeting |= meeting;
+    }
+
+    fn timeout(&self) -> Duration {
+        let ms = if self.changing_mic || self.changing_meeting {
+            8
+        } else if self.meeting.held() || self.draining {
+            40
+        } else {
+            // Reads still return immediately on input. Idle wakes service
+            // the main run loop, new frames and the 95 ms LED animation.
+            100
+        };
+        Duration::from_millis(ms)
     }
 
     fn read(
@@ -194,6 +222,10 @@ impl<T: Clone> Reports<T> {
         at: Instant,
         launch: impl FnMut(crate::input::App),
     ) -> (bool, Option<(T, bool)>) {
+        if matches!(report, StreamDeckInput::NoData) {
+            self.changing_mic = false;
+            self.changing_meeting = false;
+        }
         if interrupted || self.draining {
             self.meeting.cancel();
             self.draining = interrupted || !matches!(report, StreamDeckInput::NoData);
@@ -208,19 +240,28 @@ impl<T: Clone> Reports<T> {
         } else {
             (false, None)
         };
-        (mic, self.meeting.update(down, target, at))
+        if self.changing_meeting && down == Some(true) && !self.meeting.held() {
+            self.meeting.suppress(down);
+        }
+        (
+            mic && !self.changing_mic,
+            self.meeting.update(down, target, at),
+        )
     }
 }
 
 fn session(
+    reports: &mut Reports<Target>,
     latest: &Latest,
-    stop: &AtomicBool,
+    activity: &crate::live::Activity,
     brightness: u8,
     teams: &Controller,
-    calendar: &Monitor,
+    calendar: &Arc<Monitor>,
     apps: &Launcher,
 ) -> Result<()> {
     let deck = discover(true)?.expect("connection requested");
+    let stop = &activity.stop;
+    let session = activity.connect();
     let blank = encode(&RgbImage::new(96, 96), false)?;
     let mut status = StatusGuard {
         reminder: false,
@@ -238,7 +279,6 @@ fn session(
         },
     };
     let mut previous: Option<Arc<Frame>> = None;
-    let mut reports = Reports::new();
     let mut led = RightLed::new();
     let mut last = SystemTime::now();
     let mut waiting = false;
@@ -248,7 +288,7 @@ fn session(
         let now = SystemTime::now();
         // USB can resume before the dashboard. Blank sensitive pixels once,
         // then drain reports until a fresh frame is available.
-        let stale = !fresh(frame.sampled, now);
+        let stale = frame.session != session || !fresh(frame.sampled, now);
         let gap = !fresh(last, now);
         if gap || (stale && !waiting) {
             // On reconnect, the hardware may still show an old reminder.
@@ -261,6 +301,12 @@ fn session(
         last = now;
         if !stale {
             if previous.as_ref().is_none_or(|p| !Arc::ptr_eq(&frame, p)) {
+                if let Some(old) = &previous {
+                    reports.transition(
+                        frame.teams.reading != old.teams.reading,
+                        !frame.target.same_action(&old.target),
+                    );
+                }
                 status.reminder |= frame.reminder;
                 paint(&deck, &frame, previous.as_deref(), brightness)?;
                 status.reminder = frame.reminder;
@@ -273,7 +319,7 @@ fn session(
                 deck.set_touchpoint_color(1, r, g, b)?;
             }
         }
-        let report = deck.read_input(Some(Duration::from_millis(40)))?;
+        let report = deck.read_input(Some(reports.timeout()))?;
         // Sleep can also span a blocking HID read. Never bind a queued
         // press or an unfinished hold to an outdated invitation.
         if stop.load(Ordering::Relaxed) {
@@ -290,7 +336,7 @@ fn session(
             teams.press(frame.teams);
         }
         if let Some((target, long)) = meeting {
-            calendar.launch(target, long);
+            calendar.launch(target, long, stop);
         }
     }
     Ok(())
@@ -298,17 +344,33 @@ fn session(
 
 pub fn run(
     latest: Latest,
-    stop: &AtomicBool,
+    activity: &crate::live::Activity,
     brightness: u8,
     teams: &Controller,
-    calendar: &Monitor,
+    calendar: &Arc<Monitor>,
     apps: &Launcher,
 ) {
+    let stop = &activity.stop;
+    // A held key may send no initial report on reconnect. Keep its latch
+    // until an observed release instead of treating it as a new press.
+    let mut reports = Reports::new();
     let mut delay = 1;
     let mut previous = String::new();
     while !stop.load(Ordering::Relaxed) {
         let start = SystemTime::now();
-        if let Err(err) = session(&latest, stop, brightness, teams, calendar, apps) {
+        if let Err(err) = session(
+            &mut reports,
+            &latest,
+            activity,
+            brightness,
+            teams,
+            calendar,
+            apps,
+        ) {
+            reports.disconnect();
+            activity.disconnect();
+            teams.reset();
+            calendar.disconnect();
             let message = err.to_string();
             if message != previous || start.elapsed().is_ok_and(|t| t > Duration::from_secs(5)) {
                 eprintln!("{message}. Retrying automatically.");
@@ -330,6 +392,71 @@ pub fn run(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::atomic::AtomicBool;
+
+    #[test]
+    fn queued_edges_during_paint_never_trigger_replacement_actions() {
+        use StreamDeckInput::{ButtonStateChange, NoData};
+        let keys = |down| ButtonStateChange(vec![down, false, false, false, down, down]);
+        let mut reports = Reports::new();
+        let mut launched = 0;
+        let mut read = |r: &mut Reports<i32>, report, id| {
+            r.read(report, false, &id, Instant::now(), |_| launched += 1)
+        };
+        read(&mut reports, NoData, 1);
+        for id in [2, 1] {
+            let queued = keys(true);
+            reports.transition(true, true);
+            // An unrelated repaint before the queue drains cannot rearm it.
+            reports.transition(false, false);
+            assert_eq!(read(&mut reports, queued, id), (false, None));
+            assert_eq!(read(&mut reports, NoData, id), (false, None));
+            assert_eq!(read(&mut reports, keys(true), id), (false, None));
+            assert_eq!(read(&mut reports, keys(false), id), (false, None));
+            assert_eq!(read(&mut reports, keys(true), id), (true, None));
+            assert_eq!(
+                read(&mut reports, keys(false), id),
+                (false, Some((id, false)))
+            );
+        }
+        assert_eq!(launched, 4);
+    }
+
+    #[test]
+    fn transition_preserves_holds_and_other_keys() {
+        use StreamDeckInput::{ButtonStateChange, NoData};
+        let mut r = Reports::new();
+        let start = Instant::now();
+        let keys = |mic, meeting| ButtonStateChange(vec![false, false, false, false, mic, meeting]);
+        let read =
+            |r: &mut Reports<i32>, report, id| r.read(report, false, &id, start, |_| panic!());
+        read(&mut r, NoData, 1);
+        r.transition(true, false);
+        assert_eq!(read(&mut r, keys(true, true), 1), (false, None));
+        read(&mut r, NoData, 1);
+        read(&mut r, keys(false, true), 1);
+        r.transition(false, true);
+        assert_eq!(read(&mut r, keys(true, false), 2), (true, Some((1, false))));
+        assert_eq!(read(&mut r, keys(false, true), 2), (false, None));
+        assert_eq!(read(&mut r, keys(false, false), 2), (false, None));
+    }
+
+    #[test]
+    fn reconnect_preserves_held_latches_without_an_initial_report() {
+        use StreamDeckInput::{ButtonStateChange, NoData};
+        let keys = |down| ButtonStateChange(vec![false, false, false, false, down, down]);
+        let mut r = Reports::new();
+        let read =
+            |r: &mut Reports<i32>, report| r.read(report, false, &1, Instant::now(), |_| panic!());
+        read(&mut r, NoData);
+        assert_eq!(read(&mut r, keys(true)), (true, None));
+        r.disconnect();
+        read(&mut r, NoData);
+        assert_eq!(read(&mut r, keys(true)), (false, None));
+        assert_eq!(read(&mut r, keys(false)), (false, None));
+        assert_eq!(read(&mut r, keys(true)), (true, None));
+        assert_eq!(read(&mut r, keys(false)), (false, Some((1, false))));
+    }
 
     #[test]
     fn drain_queued_taps_and_held_keys_in_both_wake_orders() {

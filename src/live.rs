@@ -11,7 +11,7 @@ use anyhow::{Context, Result, ensure};
 use chrono::{Local, Timelike};
 use std::{
     sync::{
-        Arc, Mutex,
+        Arc, Condvar, Mutex,
         atomic::{AtomicBool, Ordering},
     },
     thread,
@@ -19,15 +19,62 @@ use std::{
 };
 use sysinfo::System;
 
+// Odd generations are connected. Keep workers and their polling schedules
+// alive across USB outages, but park them until discovery succeeds again.
+#[derive(Default)]
+pub(crate) struct Activity {
+    pub stop: Arc<AtomicBool>,
+    generation: Mutex<u64>,
+    resumed: Condvar,
+}
+
+impl Activity {
+    pub fn connect(&self) -> u64 {
+        let mut generation = self.generation.lock().unwrap();
+        debug_assert_eq!(*generation % 2, 0);
+        *generation = generation.wrapping_add(1);
+        self.resumed.notify_all();
+        *generation
+    }
+
+    pub fn disconnect(&self) {
+        let mut generation = self.generation.lock().unwrap();
+        if *generation % 2 == 1 {
+            *generation = generation.wrapping_add(1);
+        }
+    }
+
+    pub fn current(&self, session: u64) -> bool {
+        !self.stop.load(Ordering::Relaxed) && *self.generation.lock().unwrap() == session
+    }
+
+    pub fn wait(&self) -> Option<u64> {
+        let mut generation = self.generation.lock().unwrap();
+        while !self.stop.load(Ordering::Relaxed) {
+            if *generation % 2 == 1 {
+                return Some(*generation);
+            }
+            // The signal handler only sets an atomic. Bound shutdown even
+            // when no other device or worker will signal this condition.
+            generation = self
+                .resumed
+                .wait_timeout(generation, Duration::from_millis(400))
+                .unwrap()
+                .0;
+        }
+        None
+    }
+}
+
 // Keep the large CLI processes from overlapping on login, wake and resets.
 // Neither the display lock nor any cache lock is held while a CLI runs.
 #[derive(Default)]
 pub(crate) struct CliSlot(Mutex<()>);
 
 impl CliSlot {
-    pub fn run<T>(&self, stop: &AtomicBool, probe: impl FnOnce() -> T) -> Option<T> {
+    pub fn run<T>(&self, activity: &Activity, probe: impl FnOnce() -> T) -> Option<T> {
         let _guard = self.0.lock().unwrap();
-        (!stop.load(Ordering::Relaxed)).then(probe)
+        activity.wait().map(|_| probe())
     }
 }
 
@@ -35,7 +82,7 @@ fn dashboard(
     fonts: Fonts,
     latest: Latest,
     limits: Arc<Mutex<Limits>>,
-    stop: &AtomicBool,
+    activity: &Activity,
     controller: &teams::Controller,
     calendar: &calendar::Monitor,
 ) {
@@ -45,7 +92,7 @@ fn dashboard(
     let mut minute = None;
     let mut cache = render::KeyCache::default();
     let mut clock_face = None;
-    while !stop.load(Ordering::Relaxed) {
+    while let Some(session) = activity.wait() {
         let wall = SystemTime::now();
         let now = chrono::DateTime::<Local>::from(wall);
         // Skip deltas that span a sleep or the initial CPU baseline.
@@ -89,6 +136,7 @@ fn dashboard(
             clock_face.as_ref().unwrap().clone()
         };
         *latest.lock().unwrap() = Arc::new(Frame {
+            session,
             sampled: wall,
             keys,
             clock,
@@ -137,7 +185,8 @@ pub fn run() -> Result<()> {
         .context("NEO_BRIGHTNESS must be 0–100")?;
     ensure!(brightness <= 100, "NEO_BRIGHTNESS must be 0–100");
     let fonts = Fonts::load()?;
-    let stop = Arc::new(AtomicBool::new(false));
+    let activity = Activity::default();
+    let stop = activity.stop.clone();
     install_shutdown_handler(&stop)?;
     let cfg = forecast::Config::load()?;
     let initial = Limits {
@@ -152,9 +201,10 @@ pub fn run() -> Result<()> {
     let refresh_requested = AtomicBool::new(false);
     let cli = CliSlot::default();
     let (controller, rx) = teams::Controller::new();
-    let calendar = calendar::Monitor::new();
+    let calendar = Arc::new(calendar::Monitor::new());
     let now = Local::now();
     let latest = Arc::new(Mutex::new(Arc::new(Frame {
+        session: 0,
         sampled: SystemTime::now(),
         keys: render::keys(
             &fonts,
@@ -190,32 +240,34 @@ pub fn run() -> Result<()> {
         if release.is_none() {
             eprintln!("Neo main running. Press Ctrl-C to stop.");
         }
-        let events = s.spawn(supervised(&stop, || calendar.run(&stop)));
+        let events = s.spawn(supervised(&stop, || calendar.run(&activity)));
         let worker = s.spawn(supervised(&stop, || {
             dashboard(
                 fonts,
                 latest.clone(),
                 limits.clone(),
-                &stop,
+                &activity,
                 &controller,
                 &calendar,
             )
         }));
-        let cache = s.spawn(supervised(&stop, || claude::monitor(&stop, &limits, &cli)));
-        s.spawn(supervised(&stop, || teams::run(&controller, rx, &stop)));
+        let cache = s.spawn(supervised(&stop, || {
+            claude::monitor(&activity, &limits, &cli)
+        }));
+        s.spawn(supervised(&stop, || teams::run(&controller, rx, &activity)));
         s.spawn(supervised(&stop, || {
-            codex::run(&stop, &limits, &refresh_requested, &cli)
+            codex::run(&activity, &limits, &refresh_requested, &cli)
         }));
         let forecast = cfg.enabled.then(|| {
             s.spawn(supervised(&stop, || {
-                forecast::run(cfg, &stop, &limits, &refresh_requested)
+                forecast::run(cfg, &activity, &limits, &refresh_requested)
             }))
         });
         let (apps, open) = Launcher::new(&stop);
         s.spawn(supervised(&stop, open));
         device::run(
             latest.clone(),
-            &stop,
+            &activity,
             brightness,
             &controller,
             &calendar,
@@ -242,14 +294,42 @@ mod tests {
     #[test]
     fn cli_slot_covers_the_probe_and_skips_waiters_on_shutdown() {
         let slot = CliSlot::default();
-        let stop = AtomicBool::new(false);
-        assert_eq!(slot.run(&stop, || slot.0.try_lock().is_err()), Some(true));
+        let activity = Activity::default();
+        activity.connect();
+        assert_eq!(
+            slot.run(&activity, || slot.0.try_lock().is_err()),
+            Some(true)
+        );
         let guard = slot.0.lock().unwrap();
         thread::scope(|s| {
-            let queued = s.spawn(|| slot.run(&stop, || panic!("late launch")));
-            stop.store(true, Ordering::Relaxed);
+            let queued = s.spawn(|| slot.run(&activity, || panic!("late launch")));
+            activity.stop.store(true, Ordering::Relaxed);
             drop(guard);
             assert!(queued.join().unwrap().is_none());
+        });
+    }
+
+    #[test]
+    fn probes_pause_at_start_and_on_disconnect_then_resume_or_exit() {
+        let slot = CliSlot::default();
+        let activity = Activity::default();
+        for _ in 0..2 {
+            let (tx, rx) = std::sync::mpsc::channel();
+            thread::scope(|s| {
+                let worker = s.spawn(|| slot.run(&activity, || tx.send(()).unwrap()));
+                assert!(rx.recv_timeout(Duration::from_millis(50)).is_err());
+                let session = activity.connect();
+                rx.recv_timeout(Duration::from_secs(2)).unwrap();
+                assert_eq!(worker.join().unwrap(), Some(()));
+                assert!(activity.current(session));
+                activity.disconnect();
+                assert!(!activity.current(session));
+            });
+        }
+        thread::scope(|s| {
+            let waiting = s.spawn(|| slot.run(&activity, || panic!("disconnected probe")));
+            activity.stop.store(true, Ordering::Relaxed);
+            assert!(waiting.join().unwrap().is_none());
         });
     }
 

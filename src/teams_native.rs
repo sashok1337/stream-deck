@@ -259,6 +259,8 @@ impl Target {
     }
 }
 
+pub const SCAN_BUDGET: Duration = Duration::from_millis(650);
+
 fn scan(pid: i32) -> Result<Option<Target>, ()> {
     // No AX operations unless opted in and the app is running.
     if unsafe { AXIsProcessTrusted() } == 0 {
@@ -269,7 +271,7 @@ fn scan(pid: i32) -> Result<Option<Target>, ()> {
         return Err(());
     }
     let app = Owned(app);
-    let deadline = Instant::now() + Duration::from_millis(650);
+    let deadline = Instant::now() + SCAN_BUDGET;
     let mut budget = 1200;
     let mut target = None;
     let mut saw_web_area = false;
@@ -374,6 +376,11 @@ fn resolve(
         Ok(Some(state)) => state,
         Err(()) => State::Unknown,
     }
+}
+
+pub fn reset() {
+    ARMED.set(false);
+    LAST.take();
 }
 
 pub fn state(enabled: bool) -> State {

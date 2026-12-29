@@ -7,7 +7,11 @@ use objc2::rc::autoreleasepool;
 use objc2_app_kit::{NSRunningApplication, NSWorkspace, NSWorkspaceOpenConfiguration};
 use objc2_foundation::{NSArray, NSError, NSString, NSURL};
 use percent_encoding::percent_decode_str;
-use std::{borrow::Cow, sync::mpsc, time::Duration};
+use std::{
+    borrow::Cow,
+    sync::mpsc,
+    time::{Duration, Instant, SystemTime},
+};
 use url::Url;
 
 #[derive(Clone, PartialEq, Eq)]
@@ -268,10 +272,52 @@ fn calendar_url(date: i64, id: &str) -> Option<String> {
     ))
 }
 
+// A single budget includes thread scheduling, app discovery, and all
+// fallbacks. Wall time also counts sleep on macOS.
+pub(super) struct Deadline {
+    start: Instant,
+    wall: SystemTime,
+}
+
+impl Deadline {
+    pub(super) fn new() -> Self {
+        Self {
+            start: Instant::now(),
+            wall: SystemTime::now(),
+        }
+    }
+
+    fn remaining(&self) -> Result<Duration, ()> {
+        let elapsed = self
+            .start
+            .elapsed()
+            .max(self.wall.elapsed().map_err(|_| ())?);
+        Duration::from_secs(3)
+            .checked_sub(elapsed)
+            .filter(|d| !d.is_zero())
+            .ok_or(())
+    }
+
+    fn dispatch<T>(&self, valid: impl FnOnce() -> bool, send: impl FnOnce() -> T) -> Result<T, ()> {
+        if !valid() {
+            return Err(());
+        }
+        self.remaining()?;
+        Ok(send())
+    }
+}
+
 // Called on the launch worker only. NSWorkspace copies its completion block,
 // which owns only the sender, and invokes it on a concurrent queue. A timeout
 // means delivery is uncertain, so never open a second client in that case.
-fn launch(workspace: &NSWorkspace, bundle: Option<&str>, raw: Option<&str>) -> Result<bool, ()> {
+fn launch(
+    workspace: &NSWorkspace,
+    bundle: Option<&str>,
+    raw: Option<&str>,
+    deadline: &Deadline,
+    valid: &impl Fn() -> bool,
+) -> Result<bool, ()> {
+    deadline.remaining()?;
     let app = if let Some(id) = bundle {
         let Some(app) = workspace.URLForApplicationWithBundleIdentifier(&NSString::from_str(id))
         else {
@@ -300,21 +346,32 @@ fn launch(workspace: &NSWorkspace, bundle: Option<&str>, raw: Option<&str>) -> R
             {
                 return Ok(false);
             }
-            workspace.openURLs_withApplicationAtURL_configuration_completionHandler(
-                &NSArray::from_slice(&[&*url]),
+            let urls = NSArray::from_slice(&[&*url]);
+            deadline.dispatch(valid, || {
+                workspace.openURLs_withApplicationAtURL_configuration_completionHandler(
+                    &urls,
+                    &app,
+                    &config,
+                    Some(&done),
+                )
+            })?;
+        } else {
+            deadline.dispatch(valid, || {
+                workspace.openURL_configuration_completionHandler(&url, &config, Some(&done))
+            })?;
+        }
+    } else if let Some(app) = app {
+        deadline.dispatch(valid, || {
+            workspace.openApplicationAtURL_configuration_completionHandler(
                 &app,
                 &config,
                 Some(&done),
-            );
-        } else {
-            workspace.openURL_configuration_completionHandler(&url, &config, Some(&done));
-        }
-    } else if let Some(app) = app {
-        workspace.openApplicationAtURL_configuration_completionHandler(&app, &config, Some(&done));
+            )
+        })?;
     } else {
         return Ok(false);
     }
-    rx.recv_timeout(Duration::from_secs(8)).map_err(|_| ())
+    rx.recv_timeout(deadline.remaining()?).map_err(|_| ())
 }
 
 pub fn open(
@@ -322,6 +379,8 @@ pub fn open(
     date: Option<(i64, &str)>,
     prefer_native: bool,
     preferred_browser: &str,
+    deadline: Deadline,
+    valid: impl Fn() -> bool,
 ) -> bool {
     autoreleasepool(|_| {
         let workspace = NSWorkspace::sharedWorkspace();
@@ -330,7 +389,7 @@ pub fn open(
             date,
             prefer_native,
             preferred_browser,
-            |bundle, raw| launch(&workspace, bundle, raw),
+            |bundle, raw| launch(&workspace, bundle, raw, &deadline, &valid),
         )
     })
     .unwrap_or(false)
@@ -573,6 +632,34 @@ mod tests {
             },
         );
         assert_eq!(result, Ok(true));
+    }
+
+    #[test]
+    fn rejected_native_launch_cannot_fall_back_after_expiry_or_cancellation() {
+        let link = extract("https://zoom.us/j/123456789").unwrap();
+        for expire in [false, true] {
+            let mut deadline = Deadline::new();
+            let mut current = true;
+            let mut calls = 0;
+            let result = route(Some(&link), None, true, "default", |app, _| {
+                let sent = deadline.dispatch(
+                    || current,
+                    || {
+                        assert_eq!(app, Some(ZOOM));
+                        calls += 1;
+                        false
+                    },
+                )?;
+                if expire {
+                    deadline.wall -= Duration::from_secs(4);
+                } else {
+                    current = false;
+                }
+                Ok(sent)
+            });
+            assert_eq!(result, Err(()));
+            assert_eq!(calls, 1);
+        }
     }
 
     #[test]

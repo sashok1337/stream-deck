@@ -441,3 +441,24 @@ fn normalized_title_stops_after_the_display_limit() {
         "Daily sync"
     );
 }
+
+#[test]
+fn refresh_keeps_a_stable_action_but_rejects_replaced_links_and_disconnects() {
+    let cfg = config(&[]);
+    let monitor = Monitor::with_config(Some(cfg.clone()));
+    let show = |link| {
+        let agenda = collect(vec![(event("one", "work", 30), link)], &cfg);
+        monitor.publish_for_test(Ok(Arc::new(agenda)), NOW);
+        monitor
+            .display(Local.timestamp_opt(NOW, 0).unwrap(), false)
+            .target
+    };
+    let first = show(MEET);
+    assert!(first.same_action(&show(MEET)));
+    let replaced = show(TEAMS);
+    assert!(!first.same_action(&replaced));
+    assert!(!monitor.current(&first, NOW));
+    monitor.disconnect();
+    assert!(!monitor.current(&replaced, NOW));
+    assert!(!replaced.same_action(&show(TEAMS)));
+}

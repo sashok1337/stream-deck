@@ -1,4 +1,5 @@
 mod audio;
+mod cache;
 mod calendar;
 mod claude;
 mod claude_probe;

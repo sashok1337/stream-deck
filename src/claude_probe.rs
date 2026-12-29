@@ -19,7 +19,7 @@ const COLS: u16 = 160;
 const MAX_OUTPUT: usize = 1024 * 1024;
 const BATCH_BYTES: usize = 64 * 1024;
 const BATCH_TIME: Duration = Duration::from_millis(4);
-const PARTIAL_TIMEOUT: Duration = Duration::from_millis(800);
+const PANEL_SETTLE: Duration = Duration::from_millis(800);
 
 pub fn cli() -> Option<PathBuf> {
     let executable = |path: &PathBuf| {
@@ -37,7 +37,7 @@ pub fn cli() -> Option<PathBuf> {
         .find(executable)
 }
 
-#[derive(Debug, Default, Clone, Copy)]
+#[derive(Debug, Default, Clone, Copy, PartialEq)]
 pub struct Probe {
     pub limits: Claude,
     pub retry_at: Option<i64>,
@@ -173,6 +173,26 @@ fn read_batch(reader: &mut impl Read, buffer: &mut [u8]) -> Result<(usize, bool)
     Ok((count, false))
 }
 
+// A bare reset at the active end of the terminal may still be missing
+// digits, AM/PM or a zone. Even EOF or a long pause cannot settle that
+// ambiguity. Keep complete rows and accept bare 24-hour times after CRLF.
+fn complete_rows<'a>(screen: &'a str, terminal: &vt100::Screen) -> &'a str {
+    let Some((head, tail)) = screen.rsplit_once('\n') else {
+        return screen;
+    };
+    if tail.contains("reset")
+        && tail.trim_end().ends_with(|c: char| c.is_ascii_digit())
+        // contents() joins soft wraps, while the cursor uses physical rows.
+        && screen.lines().count() == 1 + (0..terminal.cursor_position().0)
+            .filter(|&row| !terminal.row_wrapped(row))
+            .count()
+    {
+        head
+    } else {
+        screen
+    }
+}
+
 fn exchange(
     mut reader: impl Read,
     mut writer: impl Write,
@@ -212,7 +232,7 @@ fn exchange(
         remaining -= count;
         if count == 0 {
             if let Some((since, probe)) = partial
-                && (eof || since.elapsed() >= PARTIAL_TIMEOUT)
+                && (eof || since.elapsed() >= PANEL_SETTLE)
             {
                 return Ok(probe);
             }
@@ -224,14 +244,17 @@ fn exchange(
         let screen = parser.screen().contents().to_lowercase();
         check_errors(&screen)?;
         if submitted {
-            let probe = panel.observe(&screen, received);
+            let rows = complete_rows(&screen, parser.screen());
+            let probe = panel.observe(rows, received);
             let limits = probe.limits;
             if limits != Claude::default() || probe.retry_at.is_some() {
-                let since = partial.map_or_else(Instant::now, |(since, _)| since);
-                if eof
-                    || (limits.five_hour.is_some() && limits.seven_day.is_some())
-                    || since.elapsed() >= PARTIAL_TIMEOUT
-                {
+                // A PTY batch can end before " PM" or the last digit of a
+                // reset. Wait for a stable result even when both rows parse.
+                // Cursor-only redraws must not keep the probe alive forever.
+                let since = partial
+                    .filter(|(_, previous)| *previous == probe)
+                    .map_or_else(Instant::now, |(since, _)| since);
+                if eof || since.elapsed() >= PANEL_SETTLE {
                     return Ok(probe);
                 }
                 partial = Some((since, probe));
@@ -582,6 +605,77 @@ mod tests {
             limits.seven_day,
             Window::new(92., at(1, 1, 14, 25).timestamp(), now.timestamp_millis())
         );
+    }
+
+    #[test]
+    fn incomplete_final_time_is_excluded_even_if_the_terminal_stops() {
+        let now = at(12, 31, 22, 22);
+        let mut parser = vt100::Parser::new(ROWS, COLS, 0);
+        parser.process(&vec![b'x'; usize::from(COLS) + 1]);
+        parser.process(
+            b"\r\ncurrent session\r\n0% used\r\ncurrent week\r\n92% used\r\nresets tomorrow at 2:25",
+        );
+        assert!(parser.screen().row_wrapped(0));
+        let read = |screen: &vt100::Screen| parse(complete_rows(&screen.contents(), screen), now);
+        let truncated = read(parser.screen());
+        assert!(truncated.five_hour.is_some());
+        assert!(truncated.seven_day.is_none());
+        parser.process(b"\r\n");
+        assert_eq!(
+            read(parser.screen()).seven_day.unwrap().reset,
+            Some(at(1, 1, 2, 25).timestamp())
+        );
+    }
+
+    #[test]
+    fn exchange_waits_for_a_split_meridiem_and_time_zone() {
+        struct Fragments<'a>(std::slice::Iter<'a, &'a str>);
+        impl Read for Fragments<'_> {
+            fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+                match self.0.next() {
+                    None => Ok(0),
+                    Some(&"") => Err(ErrorKind::WouldBlock.into()),
+                    Some(part) => part.as_bytes().read(buf),
+                }
+            }
+        }
+        for (suffix, expected) in [(" PM", "14:25"), (" AM", "02:25"), ("", "02:25")] {
+            let parts = [
+                "❯ ",
+                "",
+                "/usage\r\n❯ /usage   show plan limits",
+                "",
+                "\x1b[2J\x1b[HCurrent session\r\n0% used\r\nCurrent week\r\n92% used\r\nResets tomorrow at 2:2",
+                "",
+                "5",
+                "",
+                "",
+                suffix,
+                "",
+                " (UT",
+                "",
+                "C)\r\n",
+            ];
+            let mut reader = Fragments(parts.iter());
+            let mut sent = Vec::new();
+            let probe = exchange(
+                &mut reader,
+                &mut sent,
+                &AtomicBool::new(false),
+                Duration::from_secs(2),
+            )
+            .unwrap();
+            assert_eq!(sent, b"/usage\r");
+            assert!(reader.0.as_slice().is_empty());
+            let reset = probe.limits.seven_day.unwrap().reset.unwrap();
+            assert_eq!(
+                DateTime::from_timestamp(reset, 0)
+                    .unwrap()
+                    .format("%H:%M")
+                    .to_string(),
+                expected
+            );
+        }
     }
 
     #[test]

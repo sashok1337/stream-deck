@@ -153,6 +153,10 @@ impl<T: Clone> MeetingButton<T> {
         Self { held: None }
     }
 
+    pub fn held(&self) -> bool {
+        self.held.is_some()
+    }
+
     pub fn cancel(&mut self) {
         if let Some((_, target)) = &mut self.held {
             *target = None;

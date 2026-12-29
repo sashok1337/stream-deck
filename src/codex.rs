@@ -183,18 +183,38 @@ impl Schedule {
     }
 }
 
+// Consume the entire JSON tree before entering the polling wait. Failure
+// preserves a prior reading, whereas a successful reply can clear it.
+fn apply_response(
+    limits: &Mutex<Limits>,
+    response: Option<Value>,
+    now_ms: i64,
+) -> (bool, Option<i64>) {
+    let reading = response.map(|value| weekly(&value, now_ms));
+    let mut current = limits.lock().unwrap();
+    if let Some(window) = reading {
+        current.codex = window;
+    }
+    let reset = current
+        .codex
+        .and_then(|w| w.reset)
+        .filter(|r| *r > now_ms / 1000);
+    (reading.is_some() && reset.is_some(), reset)
+}
+
 pub fn run(
-    stop: &AtomicBool,
+    activity: &crate::live::Activity,
     limits: &Mutex<Limits>,
     refresh_requested: &AtomicBool,
     slot: &crate::live::CliSlot,
 ) {
+    let stop = &activity.stop;
     let mut retry = INITIAL_RETRY;
     let mut warned = false;
     let mut connected = false;
-    while !stop.load(Ordering::Relaxed) {
+    while activity.wait().is_some() {
         let response = cli().and_then(|path| {
-            slot.run(stop, || {
+            slot.run(activity, || {
                 query(
                     Command::new(path).args(["app-server", "--listen", "stdio://"]),
                     stop,
@@ -207,19 +227,8 @@ pub fn run(
             break;
         }
         let now = Utc::now();
-        let mut current = limits.lock().unwrap();
-        // Keep a previous observation through transient failures, never
-        // through a successful response with no weekly quota.
-        if let Some(result) = &response {
-            current.codex = weekly(result, now.timestamp_millis());
-        }
-        let reset = current
-            .codex
-            .and_then(|w| w.reset)
-            .filter(|r| *r > now.timestamp());
-        drop(current);
-
-        let wait = if response.is_some() && reset.is_some() {
+        let (received, reset) = apply_response(limits, response, now.timestamp_millis());
+        let wait = if received {
             if !connected || warned {
                 eprintln!("Codex weekly limit received.");
                 connected = true;
@@ -244,7 +253,7 @@ pub fn run(
             backing_off: warned,
             early: None,
         };
-        while !stop.load(Ordering::Relaxed)
+        while activity.wait().is_some()
             && !schedule.due(
                 Utc::now().timestamp(),
                 completed.elapsed(),
@@ -305,6 +314,26 @@ mod tests {
         };
         assert!(!normal.due(299, Duration::from_secs(299), false));
         assert!(normal.due(301, Duration::from_secs(15), false));
+    }
+
+    #[test]
+    fn polling_keeps_only_the_window_and_distinguishes_failure_from_no_quota() {
+        let limits = Mutex::new(Limits::default());
+        let reply = |s| Some(serde_json::from_str(s).unwrap());
+        assert_eq!(
+            apply_response(&limits, reply(PRIMARY), OBS),
+            (true, Some(2_000_000_000))
+        );
+        assert_eq!(
+            apply_response(&limits, None, OBS),
+            (false, Some(2_000_000_000))
+        );
+        assert_eq!(limits.lock().unwrap().codex.unwrap().used, 38.);
+        assert_eq!(
+            apply_response(&limits, reply(UNRELATED), OBS),
+            (false, None)
+        );
+        assert!(limits.lock().unwrap().codex.is_none());
     }
 
     #[test]

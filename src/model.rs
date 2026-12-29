@@ -58,9 +58,11 @@ impl Window {
             observed_ms,
         }
     }
+    pub fn observed_by(self, now: i64) -> bool {
+        self.observed_ms > 0 && self.observed_ms / 1000 <= now + 5
+    }
     pub fn current(self, now: i64) -> bool {
-        self.observed_ms > 0
-            && self.observed_ms / 1000 <= now + 5
+        self.observed_by(now)
             && self.reset.map_or_else(
                 || self.used == 0. && now - self.observed_ms / 1000 < 2 * STALE_AFTER,
                 |reset| reset > now,

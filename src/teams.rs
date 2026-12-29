@@ -5,7 +5,6 @@ use crate::{
 use std::{
     sync::{
         Mutex,
-        atomic::{AtomicBool, Ordering},
         mpsc::{self, Receiver, SyncSender},
     },
     time::{Duration, Instant, SystemTime},
@@ -155,6 +154,10 @@ impl Controller {
         }
     }
 
+    pub fn reset(&self) {
+        *self.latest.lock().unwrap() = Sample::default();
+    }
+
     pub fn press(&self, shown: Sample) {
         let now = SystemTime::now();
         if shown.fresh(now) && shown.reading.plan().is_some() {
@@ -228,13 +231,21 @@ impl Gate {
         // both generations, the states and the age after the AX scan.
         if !plan.mute {
             let fresh = refresh();
-            if self.authorize(press, fresh, SystemTime::now()).is_none() {
-                *controller.latest.lock().unwrap() = fresh;
+            let now = SystemTime::now();
+            // A synchronized unmute requires another full AX validation
+            // after HAL readback. Don't start changing local inputs if a slow
+            // first scan has already used up that budget.
+            let too_late = plan.toggle_teams
+                && !press.fresh(now + audio::READBACK_DELAY + native::SCAN_BUDGET);
+            if too_late || self.authorize(press, fresh, now).is_none() {
+                // A disconnect can occur during refresh. Publish only from
+                // the normal session-checked sampling loop.
+                controller.reset();
                 eprintln!("Microphone or meeting changed, or press expired. Unmute cancelled.");
                 return;
             }
         }
-        *controller.latest.lock().unwrap() = Sample::default();
+        controller.reset();
         if !set_inputs(actual.inputs, plan.mute) {
             eprintln!("Could not confirm all microphone controls. Check --doctor.");
             if !plan.mute {
@@ -251,20 +262,35 @@ impl Gate {
     }
 }
 
-pub fn run(controller: &Controller, rx: Receiver<Press>, stop: &AtomicBool) {
+pub fn run(controller: &Controller, rx: Receiver<Press>, activity: &crate::live::Activity) {
     let enabled = enabled();
     let mut gate = Gate::default();
-    while !stop.load(Ordering::Relaxed) {
+    let mut previous = None;
+    while let Some(session) = activity.wait() {
+        if previous.replace(session) != Some(session) {
+            // No current sample exists yet. Forget any queued press, pending
+            // confirmation and thread-local device history from before USB loss.
+            let _ = rx.try_recv();
+            gate = Gate::default();
+            audio::reset();
+            native::reset();
+        }
         let actual = Sample::collect(enabled);
-        *controller.latest.lock().unwrap() = Sample {
-            reading: gate.update(actual.reading, Instant::now()),
-            ..actual
-        };
+        {
+            let mut latest = controller.latest.lock().unwrap();
+            if !activity.current(session) {
+                continue;
+            }
+            *latest = Sample {
+                reading: gate.update(actual.reading, Instant::now()),
+                ..actual
+            };
+        }
         let delay = if gate.pending.is_some() { 100 } else { 400 };
         if let Ok(press) = rx.recv_timeout(Duration::from_millis(delay))
-            && !stop.load(Ordering::Relaxed)
+            && activity.current(session)
         {
-            let still_valid = || !stop.load(Ordering::Relaxed) && press.fresh(SystemTime::now());
+            let still_valid = || activity.current(session) && press.fresh(SystemTime::now());
             gate.dispatch(
                 controller,
                 press,
@@ -398,7 +424,32 @@ mod tests {
                 |_, _| panic!("stale press wrote to HAL"),
                 |_| panic!("stale press toggled Teams"),
             );
-            assert_eq!(ctl.current().reading, fresh);
+            assert_eq!(ctl.current().reading, Reading::default());
+        }
+    }
+
+    #[test]
+    fn slow_teams_refresh_cancels_before_local_unmute() {
+        let (ctl, _) = Controller::new();
+        let now = SystemTime::now();
+        for state in [State::Muted, State::Closed] {
+            let shown = Sample {
+                sampled: now - Duration::from_millis(500),
+                reading: reading(state),
+            };
+            let mut wrote = false;
+            Gate::default().dispatch(
+                &ctl,
+                Press(shown, shown.sampled),
+                shown,
+                || sample(shown.reading),
+                |_, _| {
+                    wrote = true;
+                    true
+                },
+                |_| panic!("late AX action"),
+            );
+            assert_eq!(wrote, state == State::Closed);
         }
     }
 

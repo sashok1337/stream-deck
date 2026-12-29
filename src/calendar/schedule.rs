@@ -23,6 +23,14 @@ pub(super) struct Meeting {
 }
 
 impl Meeting {
+    pub(super) fn same_action(&self, other: &Self) -> bool {
+        self.start == other.start
+            && self.end == other.end
+            && self.calendar == other.calendar
+            && self.id == other.id
+            && self.link == other.link
+    }
+
     pub fn provider(&self) -> Provider {
         self.link
             .as_ref()

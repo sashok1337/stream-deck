@@ -162,6 +162,13 @@ struct Control {
     element: u32,
     muted: bool,
 }
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Write {
+    Unchanged,
+    Sent,
+    Failed,
+}
+
 impl Control {
     fn inspect(device: u32, element: u32) -> Option<Self> {
         let addr = Address::mute(element);
@@ -182,20 +189,20 @@ impl Control {
             muted,
         })
     }
-    fn apply(self, mute: bool, still_valid: &impl Fn() -> bool) -> bool {
+    fn apply(self, mute: bool, still_valid: &impl Fn() -> bool) -> Write {
         let Some(current) = Self::inspect(self.device, self.element) else {
-            return false;
+            return Write::Failed;
         };
         if current.muted == mute {
-            return true;
+            return Write::Unchanged;
         }
         // The HAL checks above can block, even across a sleep.
         if !still_valid() {
-            return false;
+            return Write::Failed;
         }
         let value = u32::from(mute);
         // SAFETY: kAudioDevicePropertyMute accepts a UInt32, borrowed for this call.
-        unsafe {
+        if unsafe {
             AudioObjectSetPropertyData(
                 self.device,
                 &Address::mute(self.element),
@@ -204,6 +211,10 @@ impl Control {
                 4,
                 ptr::from_ref(&value).cast(),
             ) == 0
+        } {
+            Write::Sent
+        } else {
+            Write::Failed
         }
     }
 }
@@ -355,7 +366,7 @@ impl Snapshot {
         }
     }
 
-    fn confirmed(&self, before: &Self, mute: bool) -> bool {
+    fn same_controls(&self, before: &Self) -> bool {
         !self.controls.is_empty()
             && self.controls.len() == before.controls.len()
             && self.unknown == before.unknown
@@ -364,11 +375,29 @@ impl Snapshot {
                 .controls
                 .iter()
                 .zip(&before.controls)
-                .all(|(after, old)| {
-                    after.device == old.device
-                        && after.element == old.element
-                        && after.muted == mute
-                })
+                .all(|(after, old)| after.device == old.device && after.element == old.element)
+    }
+
+    fn confirmed(&self, before: &Self, mute: bool) -> bool {
+        self.same_controls(before) && self.controls.iter().all(|c| c.muted == mute)
+    }
+
+    fn partial_mute(&self, before: &Self, writes: &[Write]) -> bool {
+        if self.state() != State::Mixed || !self.same_controls(before) {
+            return false;
+        }
+        // Only a change we requested and actually observed can enable undo.
+        // An unchanged Mixed result must keep the next action as mute.
+        let mut changed = false;
+        for (i, (after, old)) in self.controls.iter().zip(&before.controls).enumerate() {
+            if after.muted != old.muted {
+                if !after.muted || writes.get(i) != Some(&Write::Sent) {
+                    return false;
+                }
+                changed = true;
+            }
+        }
+        changed
     }
 
     fn same_live_inputs(&self, current: &Self) -> bool {
@@ -399,6 +428,11 @@ thread_local! {
 
 pub fn generation() -> u64 {
     GENERATION.get()
+}
+
+pub fn reset() {
+    LAST.take();
+    PARTIAL.take();
 }
 
 pub fn state() -> State {
@@ -473,6 +507,8 @@ pub fn diagnose() {
     }
 }
 
+pub const READBACK_DELAY: Duration = Duration::from_millis(40);
+
 pub fn set(expected: State, mute: bool, still_valid: impl Fn() -> bool) -> bool {
     let Some(shown) = LAST.take() else {
         return false;
@@ -483,7 +519,7 @@ pub fn set(expected: State, mute: bool, still_valid: impl Fn() -> bool) -> bool 
     }
     PARTIAL.take();
     // A failing device must not prevent the remaining inputs from being muted.
-    let mut accepted = true;
+    let mut writes = Vec::with_capacity(before.controls.len());
     for control in &before.controls {
         if !mute
             && !before.inputs.iter().any(|i| {
@@ -492,19 +528,19 @@ pub fn set(expected: State, mute: bool, still_valid: impl Fn() -> bool) -> bool 
         {
             return false;
         }
-        accepted &= control.apply(mute, &still_valid);
+        writes.push(control.apply(mute, &still_valid));
     }
     // Drivers may apply writes asynchronously. Only read back; never reissue.
     for _ in 0..6 {
-        thread::sleep(Duration::from_millis(40));
+        thread::sleep(READBACK_DELAY);
         let after = Snapshot::collect();
         if after.confirmed(&before, mute) {
             observe(after);
-            return accepted;
+            return !writes.contains(&Write::Failed);
         }
     }
     let after = Snapshot::collect();
-    if mute && before.inputs == after.inputs && after.state() == State::Mixed {
+    if mute && after.partial_mute(&before, &writes) {
         PARTIAL.set(Some(after));
     }
     false
@@ -629,6 +665,35 @@ mod tests {
         same.controls[1].element = 2;
         assert!(!same.authorized(&same, State::PartialMuted, false));
         PARTIAL.take();
+    }
+
+    #[test]
+    fn reconnect_forgets_partial_mute_undo_even_if_the_snapshot_matches() {
+        let mixed = || snapshot(&[true, false], 0);
+        PARTIAL.set(Some(mixed()));
+        assert_eq!(observe(mixed()), State::PartialMuted);
+        let previous = generation();
+        reset();
+        assert_eq!(observe(mixed()), State::Mixed);
+        assert_ne!(generation(), previous);
+    }
+
+    #[test]
+    fn only_a_verified_partial_mute_can_change_the_next_press() {
+        use Write::*;
+        let mixed = snapshot(&[true, false, false], 0);
+        for outcome in [Failed, Sent, Unchanged] {
+            assert!(!mixed.partial_mute(&mixed, &[Unchanged, outcome, outcome]));
+        }
+        let mut partial = snapshot(&[true, true, false], 0);
+        let writes = [Unchanged, Sent, Failed];
+        assert!(partial.partial_mute(&mixed, &writes));
+        assert!(!partial.partial_mute(&mixed, &[Unchanged, Failed, Failed]));
+        assert!(!partial.partial_mute(&mixed, &[Unchanged, Unchanged, Failed]));
+        partial.controls[1].element += 1;
+        assert!(!partial.partial_mute(&mixed, &writes));
+        let reversed = snapshot(&[false, true, false], 0);
+        assert!(!reversed.partial_mute(&mixed, &writes));
     }
 
     #[test]

@@ -3,7 +3,7 @@ use crate::render::ORANGE;
 use std::{
     fs,
     io::{Read, Write},
-    os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt},
+    os::unix::fs::OpenOptionsExt,
     path::PathBuf,
 };
 use tempfile::NamedTempFile;
@@ -61,12 +61,7 @@ pub(super) struct History {
 
 impl History {
     pub fn load() -> Self {
-        let dir = std::env::var_os("NEO_CACHE_DIR")
-            .map(PathBuf::from)
-            .or_else(|| {
-                std::env::var_os("HOME").map(|h| PathBuf::from(h).join("Library/Caches/neo"))
-            });
-        let Some(dir) = dir.filter(|p| p.is_absolute()) else {
+        let Ok(dir) = crate::cache::directory() else {
             return Self::default();
         };
         Self::in_dir(dir).unwrap_or_else(|_| {
@@ -75,16 +70,8 @@ impl History {
         })
     }
 
-    pub(super) fn in_dir(dir: PathBuf) -> std::io::Result<Self> {
-        fs::DirBuilder::new()
-            .recursive(true)
-            .mode(0o700)
-            .create(&dir)?;
-        let m = dir.symlink_metadata()?;
-        // SAFETY: geteuid has no preconditions.
-        if !m.is_dir() || m.uid() != unsafe { libc::geteuid() } || m.mode() & 0o077 != 0 {
-            return Err(std::io::ErrorKind::PermissionDenied.into());
-        }
+    pub(super) fn in_dir(dir: PathBuf) -> anyhow::Result<Self> {
+        crate::cache::create_dir(&dir)?;
         let path = dir.join("calendar-reminder");
         let mut bytes = [0; 8];
         let last = match fs::File::options()
@@ -97,7 +84,7 @@ impl History {
                 i64::from_be_bytes(bytes)
             }
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => 0,
-            _ => return Err(std::io::ErrorKind::InvalidData.into()),
+            _ => anyhow::bail!("invalid calendar reminder cache"),
         };
         Ok(Self {
             dirty: false,
