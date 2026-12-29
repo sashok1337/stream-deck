@@ -1,16 +1,15 @@
-use crate::model::{Limits, Period, Window};
-use anyhow::{Result, bail, ensure};
+use crate::{
+    cli::Group,
+    model::{Limits, Period, Window},
+};
+use anyhow::{Context, Result, bail, ensure};
 use chrono::Utc;
 use serde_json::{Value, json};
 use std::{
-    env,
     io::{BufRead, BufReader, ErrorKind, Read, Write},
-    os::{
-        fd::AsRawFd,
-        unix::{fs::PermissionsExt, process::CommandExt},
-    },
+    os::{fd::AsRawFd, unix::process::CommandExt},
     path::PathBuf,
-    process::{Child, Command, Stdio},
+    process::{Command, Stdio},
     sync::{
         Mutex,
         atomic::{AtomicBool, Ordering},
@@ -26,43 +25,56 @@ const RESET_COOLDOWN: Duration = Duration::from_secs(INITIAL_RETRY as u64);
 const RESET_DEBOUNCE: Duration = Duration::from_secs(2);
 
 pub fn cli() -> Option<PathBuf> {
-    let executable = |path: &PathBuf| {
-        path.is_absolute()
-            && path
-                .metadata()
-                .is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
-    };
-    if let Some(path) = env::var_os("NEO_CODEX_PATH") {
-        return Some(PathBuf::from(path)).filter(executable);
-    }
     let bundled =
         "/Applications/ChatGPT.app/Contents/Resources/codex-cli/CodexCLI.app/Contents/MacOS/codex";
-    env::split_paths(&env::var_os("PATH").unwrap_or_default())
-        .map(|dir| dir.join("codex"))
-        .chain([PathBuf::from(bundled)])
-        .find(executable)
+    crate::cli::find("codex", "NEO_CODEX_PATH", Some(PathBuf::from(bundled)))
 }
 
-fn weekly(result: &Value, observed_ms: i64) -> Option<Window> {
+// A malformed reply is a failed observation. Only a well-formed snapshot
+// without a weekly Codex quota should clear the last good reading.
+fn weekly(result: &Value, observed_ms: i64) -> Result<Option<Window>> {
     let snapshot = result["rateLimitsByLimitId"]
         .get("codex")
         .filter(|v| !v.is_null())
         .unwrap_or(&result["rateLimits"]);
-    if !snapshot["limitId"].is_null() && snapshot["limitId"] != "codex" {
-        return None;
-    }
-    ["primary", "secondary"].into_iter().find_map(|name| {
-        let w = &snapshot[name];
-        if w["windowDurationMins"] != 10080 {
-            return None;
+    ensure!(snapshot.is_object(), "invalid Codex rate limits");
+    if !snapshot["limitId"].is_null() {
+        let id = snapshot["limitId"]
+            .as_str()
+            .context("invalid Codex limit ID")?;
+        if id != "codex" {
+            return Ok(None);
         }
-        Window::new(
-            w["usedPercent"].as_f64()?,
-            w["resetsAt"].as_i64()?,
-            observed_ms,
-        )
-        .filter(|w| Period::Week.accepts(w))
-    })
+    }
+    // Explicit null windows report no quota. Missing both fields gives
+    // us no evidence that this response even uses the expected schema.
+    ensure!(
+        snapshot.get("primary").is_some() || snapshot.get("secondary").is_some(),
+        "missing Codex quota fields"
+    );
+    let mut invalid = false;
+    for name in ["primary", "secondary"] {
+        let w = &snapshot[name];
+        if w.is_null() {
+            continue;
+        }
+        match w["windowDurationMins"].as_u64() {
+            Some(10080) => {
+                if let (Some(used), Some(reset)) =
+                    (w["usedPercent"].as_f64(), w["resetsAt"].as_i64())
+                    && let Some(window) = Window::new(used, reset, observed_ms)
+                    && Period::Week.accepts(&window)
+                {
+                    return Ok(Some(window));
+                }
+                invalid = true;
+            }
+            Some(1..) => continue,
+            _ => invalid = true,
+        }
+    }
+    ensure!(!invalid, "invalid Codex quota window");
+    Ok(None)
 }
 
 // Newline-delimited JSON-RPC. A single deadline covers the handshake and read,
@@ -127,41 +139,25 @@ fn exchange(
     }
 }
 
-// A custom CLI path can be a launcher. Keep the leader unreaped until after
-// signalling the whole group, even when the launcher exits before its child.
-struct Server(Child);
-
-impl Drop for Server {
-    fn drop(&mut self) {
-        // Closing the pipes first gives app-server a chance to exit cleanly.
-        thread::sleep(Duration::from_millis(200));
-        let pid = self.0.id() as libc::pid_t;
-        // SAFETY: process_group(0) isolated this group and the unreaped
-        // leader's PID cannot have been reused. Never signal our own group.
-        if pid > 1 && unsafe { libc::killpg(pid, libc::SIGKILL) } != 0 {
-            let _ = self.0.kill();
-        }
-        let _ = self.0.wait();
-    }
-}
-
 fn query(command: &mut Command, stop: &AtomicBool, timeout: Duration) -> Result<Value> {
-    let mut child = Server(
-        command
-            .process_group(0)
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::null())
-            .spawn()?,
-    );
-    let input = child.0.stdin.take().expect("piped stdin");
-    let output = child.0.stdout.take().expect("piped stdout");
+    let mut child = command
+        .process_group(0)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()?;
+    let input = child.stdin.take().expect("piped stdin");
+    let output = child.stdout.take().expect("piped stdout");
+    let child = Group::new(Box::new(child));
     // SAFETY: the descriptor belongs to this live, read-only pipe. This lets
     // the worker check cancellation without leaving a blocked reader thread.
     if unsafe { libc::fcntl(output.as_raw_fd(), libc::F_SETFL, libc::O_NONBLOCK) } == -1 {
         return Err(std::io::Error::last_os_error().into());
     }
-    exchange(input, output, stop, timeout)
+    let result = exchange(input, output, stop, timeout);
+    // Closing both pipes gives app-server a chance to exit cleanly.
+    child.finish(Duration::from_millis(200));
+    result
 }
 
 // One schedule per completed account read. A global reset can bring forward
@@ -184,6 +180,15 @@ impl Schedule {
         }
     }
 
+    fn remaining(&self, now: i64, elapsed: Duration) -> Duration {
+        let wall = Duration::from_secs(self.scheduled.saturating_sub(now).max(0) as u64);
+        self.early
+            .unwrap_or(self.interval)
+            .min(self.interval)
+            .saturating_sub(elapsed)
+            .min(wall)
+    }
+
     fn due(&mut self, now: i64, elapsed: Duration, requested: bool) -> bool {
         if requested && !self.backing_off {
             self.early
@@ -202,7 +207,7 @@ fn apply_response(
     response: Option<Value>,
     now_ms: i64,
 ) -> (bool, Option<i64>) {
-    let reading = response.map(|value| weekly(&value, now_ms));
+    let reading = response.and_then(|value| weekly(&value, now_ms).ok());
     let mut current = limits.lock().unwrap();
     if let Some(window) = reading {
         current.codex = window;
@@ -261,14 +266,18 @@ pub fn run(
         };
         let completed = Instant::now();
         let mut schedule = Schedule::new(now.timestamp(), wait, reset, warned);
-        while activity.wait().is_some()
-            && !schedule.due(
-                Utc::now().timestamp(),
-                completed.elapsed(),
-                refresh_requested.swap(false, Ordering::Relaxed),
-            )
-        {
-            thread::sleep(Duration::from_millis(250));
+        while let Some(session) = activity.wait() {
+            let revision = activity.revision();
+            let wall = Utc::now().timestamp();
+            let elapsed = completed.elapsed();
+            if schedule.due(
+                wall,
+                elapsed,
+                refresh_requested.swap(false, Ordering::AcqRel),
+            ) {
+                break;
+            }
+            activity.wait_for_change(session, revision, schedule.remaining(wall, elapsed));
         }
     }
 }
@@ -280,6 +289,28 @@ mod tests {
     const SECONDARY: &str = include_str!("../tests/fixtures/codex-secondary.json");
     const UNRELATED: &str = include_str!("../tests/fixtures/codex-unrelated.json");
     const OBS: i64 = 1_999_800_000_000;
+
+    #[test]
+    fn deadline_accounts_for_personal_reset_and_debounced_global_reset() {
+        let mut schedule = Schedule::new(1000, 300, Some(1120), false);
+        assert_eq!(
+            schedule.remaining(1000, Duration::ZERO),
+            Duration::from_secs(120)
+        );
+        assert!(!schedule.due(1040, Duration::from_secs(40), true));
+        assert_eq!(
+            schedule.remaining(1040, Duration::from_secs(40)),
+            RESET_DEBOUNCE
+        );
+        assert_eq!(
+            schedule.remaining(1120, Duration::from_secs(41)),
+            Duration::ZERO
+        );
+        assert_eq!(
+            schedule.remaining(100, Duration::from_secs(41)),
+            Duration::from_secs(1)
+        );
+    }
 
     #[test]
     fn clock_rollback_cannot_extend_normal_polling_or_retry_backoff() {
@@ -341,6 +372,26 @@ mod tests {
     }
 
     #[test]
+    fn malformed_reply_does_not_clear_a_valid_week() {
+        let limits = Mutex::new(Limits::default());
+        apply_response(&limits, Some(serde_json::from_str(PRIMARY).unwrap()), OBS);
+        for bad in [
+            json!({}),
+            json!({"rateLimits":{}}),
+            json!({"rateLimitsByLimitId":{"codex":{"limitId":"codex","unknown":true}}}),
+            json!({"rateLimits":false}),
+            json!({"rateLimits":{"primary":{"windowDurationMins":10080,"usedPercent":101,"resetsAt":2000000000}}}),
+            json!({"rateLimits":{"secondary":{"windowDurationMins":"10080"}}}),
+        ] {
+            assert_eq!(
+                apply_response(&limits, Some(bad), OBS),
+                (false, Some(2_000_000_000))
+            );
+            assert_eq!(limits.lock().unwrap().codex.unwrap().used, 38.);
+        }
+    }
+
+    #[test]
     fn selects_only_codex_week() {
         for (fixture, used) in [
             (PRIMARY, Some(38.)),
@@ -349,30 +400,38 @@ mod tests {
         ] {
             let result = serde_json::from_str(fixture).unwrap();
             assert_eq!(
-                weekly(&result, OBS),
+                weekly(&result, OBS).unwrap(),
                 used.and_then(|v| Window::new(v, 2_000_000_000, OBS))
             );
         }
         let mut result: Value = serde_json::from_str(PRIMARY).unwrap();
         result["rateLimitsByLimitId"]["codex"]["primary"]["windowDurationMins"] = json!(300);
-        assert!(weekly(&result, OBS).is_none());
+        assert!(weekly(&result, OBS).unwrap().is_none());
+        assert!(
+            weekly(
+                &json!({"rateLimits":{"primary":null,"secondary":null}}),
+                OBS
+            )
+            .unwrap()
+            .is_none()
+        );
     }
 
     #[test]
     fn rejects_invalid_and_expired_data() {
         let mut result: Value = serde_json::from_str(SECONDARY).unwrap();
-        assert!(weekly(&result, 2_000_000_000_000).is_none());
+        assert!(weekly(&result, 2_000_000_000_000).is_err());
         for v in [json!(-1), json!(101), Value::Null, json!("38")] {
             result["rateLimits"]["secondary"]["usedPercent"] = v;
-            assert!(weekly(&result, OBS).is_none());
+            assert!(weekly(&result, OBS).is_err());
         }
         result["rateLimits"]["secondary"]["usedPercent"] = json!(100);
         result["rateLimits"]["secondary"]["resetsAt"] = Value::Null;
-        assert!(weekly(&result, OBS).is_none());
+        assert!(weekly(&result, OBS).is_err());
         result["rateLimits"]["secondary"]["resetsAt"] = json!(OBS / 1000 + 7 * 86400 + 60);
-        assert!(weekly(&result, OBS).is_some());
+        assert!(weekly(&result, OBS).unwrap().is_some());
         result["rateLimits"]["secondary"]["resetsAt"] = json!(OBS / 1000 + 7 * 86400 + 61);
-        assert!(weekly(&result, OBS).is_none());
+        assert!(weekly(&result, OBS).is_err());
     }
 
     #[test]

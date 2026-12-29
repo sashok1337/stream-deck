@@ -6,6 +6,62 @@ use reqwest::{
 };
 use serde_json::{Value, json};
 
+fn poll(
+    dir: &Path,
+    cfg: Config,
+    limits: &Mutex<Limits>,
+    reset: &AtomicBool,
+    clock: impl Fn() -> i64,
+    fetch: impl FnOnce() -> http::Outcome,
+) -> Result<i64> {
+    poll_current(dir, cfg, limits, reset, clock, || true, || Some(fetch()))
+}
+
+#[test]
+fn sleep_before_dispatch_never_spends_a_forecast_reservation() {
+    for cancel_at in 1..=3 {
+        let root = tempfile::tempdir().unwrap();
+        let dir = root.path().join("neo");
+        let activity = crate::live::Activity::default();
+        let session = activity.connect();
+        cache::lock(&dir)
+            .unwrap()
+            .save(
+                SCHEDULE,
+                &Schedule {
+                    next_ms: NOW - 100,
+                    failures: 2,
+                },
+            )
+            .unwrap();
+        let checks = std::cell::Cell::new(0);
+        let current = || {
+            checks.set(checks.get() + 1);
+            if checks.get() == cancel_at {
+                activity.disconnect();
+            }
+            activity.current(session)
+        };
+        let next = poll_current(
+            &dir,
+            defaults(),
+            &Mutex::new(Limits::default()),
+            &AtomicBool::new(false),
+            || NOW,
+            current,
+            || {
+                assert_eq!(cancel_at, 3);
+                assert!(!current());
+                None
+            },
+        )
+        .unwrap();
+        assert_eq!(next, NOW);
+        let schedule = cache::load::<Schedule>(&dir, SCHEDULE).unwrap().unwrap();
+        assert_eq!((schedule.next_ms, schedule.failures), (NOW - 100, 2));
+    }
+}
+
 const NOW: i64 = 1_800_000_000_000;
 fn timestamp(ms: i64) -> String {
     DateTime::from_timestamp_millis(ms).unwrap().to_rfc3339()
@@ -322,11 +378,135 @@ fn unreadable_or_corrupt_reservation_blocks_requests_until_recovery() {
     assert!(path.is_symlink());
     fs::rename(&original, &path).unwrap();
     assert_eq!(fs::read(&path).unwrap(), saved);
-    fs::write(&path, b"{").unwrap();
-    assert!(retry().is_err());
+    for bad in [
+        r#"{"#,
+        r#"{"next_ms":-1,"failures":0}"#,
+        r#"{"next_ms":1,"failures":6}"#,
+    ] {
+        fs::write(&path, bad).unwrap();
+        assert!(retry().is_err(), "accepted invalid schedule: {bad}");
+        assert_eq!(fs::read_to_string(&path).unwrap(), bad);
+    }
     fs::write(&path, saved).unwrap();
     assert_eq!(retry().unwrap(), next);
     assert_eq!(next, NOW + 3_600_000);
+}
+
+#[test]
+fn corrupt_schedule_pauses_requests_but_keeps_fresh_cached_data_visible() {
+    let root = tempfile::tempdir().unwrap();
+    let dir = root.path().join("neo");
+    crate::cache::create_dir(&dir).unwrap();
+    cache::save(&dir, CACHE, &sample(NOW, NOW - 10_000)).unwrap();
+    cache::save(&dir, SCHEDULE, &json!({})).unwrap();
+    let limits = Mutex::new(Limits::default());
+    assert!(
+        poll(
+            &dir,
+            defaults(),
+            &limits,
+            &AtomicBool::new(false),
+            || NOW + 1000,
+            || panic!("invalid schedule allowed request"),
+        )
+        .is_err()
+    );
+    assert_eq!(
+        limits.lock().unwrap().forecast.visible(NOW + 1000),
+        Display::Percent(84)
+    );
+}
+
+#[test]
+fn cache_recovery_cannot_roll_back_a_newer_in_memory_forecast() {
+    let root = tempfile::tempdir().unwrap();
+    let dir = root.path().join("neo");
+    let event = AtomicBool::new(false);
+    let limits = Mutex::new(Limits::default());
+    poll(
+        &dir,
+        defaults(),
+        &limits,
+        &event,
+        || NOW,
+        || response(sample(NOW, NOW - 1000)),
+    )
+    .unwrap();
+    let hidden = root.path().join("hidden");
+    let mut newer = sample(NOW + 300_000, NOW - 1000);
+    newer["next24Hours"]["probability"] = json!(0.33);
+    poll(
+        &dir,
+        defaults(),
+        &limits,
+        &event,
+        || NOW + 300_000,
+        || {
+            std::fs::rename(&dir, &hidden).unwrap();
+            response(newer)
+        },
+    )
+    .unwrap();
+    std::fs::rename(&hidden, &dir).unwrap();
+    let later = NOW + 600_000;
+    poll(
+        &dir,
+        defaults(),
+        &limits,
+        &event,
+        || later,
+        || {
+            assert_eq!(
+                limits.lock().unwrap().forecast.visible(later),
+                Display::Percent(33)
+            );
+            response(sample(NOW + 100_000, NOW - 1000))
+        },
+    )
+    .unwrap();
+    assert_eq!(
+        limits.lock().unwrap().forecast.visible(later),
+        Display::Percent(33)
+    );
+}
+
+#[test]
+fn replacing_the_cache_during_fetch_cannot_overwrite_another_schedule() {
+    let root = tempfile::tempdir().unwrap();
+    let dir = root.path().join("neo");
+    let replacement = root.path().join("replacement");
+    crate::cache::create_dir(&replacement).unwrap();
+    let later = NOW + 3_600_000;
+    cache::save(
+        &replacement,
+        SCHEDULE,
+        &Schedule {
+            next_ms: later,
+            failures: 0,
+        },
+    )
+    .unwrap();
+    poll(
+        &dir,
+        defaults(),
+        &Mutex::new(Limits::default()),
+        &AtomicBool::new(false),
+        || NOW,
+        || {
+            std::fs::rename(&dir, root.path().join("old")).unwrap();
+            std::fs::rename(&replacement, &dir).unwrap();
+            response(sample(NOW, NOW - 1000))
+        },
+    )
+    .unwrap();
+    assert_eq!(
+        cache::load::<Schedule>(&dir, SCHEDULE)
+            .unwrap()
+            .unwrap()
+            .next_ms,
+        later
+    );
+    assert!(!dir.join(CACHE).exists());
 }
 
 #[test]

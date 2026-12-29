@@ -5,12 +5,14 @@ mod cache;
 mod calendar;
 mod claude;
 mod claude_probe;
+mod cli;
 mod codex;
 mod device;
 mod forecast;
 mod input;
 mod live;
 mod model;
+mod notifications;
 mod preview;
 mod release;
 mod render;
@@ -55,7 +57,10 @@ fn doctor() {
 
 const USAGE: &str = "Usage: neo --preview | --doctor | --live | --claude-usage | claude-status | calendar {list|next|doctor|authorize}";
 fn main() -> anyhow::Result<()> {
-    let args: Vec<_> = std::env::args().skip(1).collect();
+    let args = std::env::args_os()
+        .skip(1)
+        .map(|arg| arg.into_string().map_err(|_| anyhow::anyhow!(USAGE)))
+        .collect::<anyhow::Result<Vec<_>>>()?;
     if let [group, action] = args.as_slice()
         && group == "calendar"
     {

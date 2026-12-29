@@ -2,20 +2,18 @@
 use crate::teams::State;
 use core_foundation_sys::{
     array::{CFArrayGetCount, CFArrayGetTypeID, CFArrayGetValueAtIndex},
-    base::{CFEqual, CFGetTypeID, CFRelease, CFRetain, CFTypeID, CFTypeRef},
+    base::{CFEqual, CFGetTypeID, CFRange, CFRelease, CFRetain, CFTypeID, CFTypeRef},
     number::{CFBooleanGetTypeID, CFBooleanGetValue},
     runloop::{CFRunLoopRunInMode, kCFRunLoopDefaultMode},
     string::{
-        CFStringCreateWithCString, CFStringGetCString, CFStringGetTypeID, CFStringRef,
-        kCFStringEncodingUTF8,
+        CFStringGetBytes, CFStringGetLength, CFStringGetTypeID, CFStringRef, kCFStringEncodingUTF8,
     },
 };
 use objc2::rc::autoreleasepool;
 use objc2_app_kit::NSRunningApplication;
-use objc2_foundation::ns_string;
+use objc2_foundation::{NSString, ns_string};
 use std::{
     cell::{Cell, RefCell},
-    ffi::CStr,
     ptr,
     time::{Duration, Instant},
 };
@@ -67,29 +65,6 @@ fn teams_pid() -> Result<Option<i32>, ()> {
     })
 }
 
-fn text(value: CFTypeRef) -> Option<String> {
-    let mut buffer = [0; 512];
-    // SAFETY: callers keep the CF object alive. Check its type before conversion.
-    unsafe {
-        if value.is_null()
-            || CFGetTypeID(value) != CFStringGetTypeID()
-            || CFStringGetCString(
-                value.cast(),
-                buffer.as_mut_ptr(),
-                buffer.len() as _,
-                kCFStringEncodingUTF8,
-            ) == 0
-        {
-            return None;
-        }
-        Some(
-            CStr::from_ptr(buffer.as_ptr())
-                .to_string_lossy()
-                .into_owned(),
-        )
-    }
-}
-
 // One +1 reference from Create, Copy or CFRetain. Never sent across threads.
 struct Owned(CFTypeRef);
 impl Drop for Owned {
@@ -99,26 +74,60 @@ impl Drop for Owned {
     }
 }
 impl Owned {
-    fn name(key: &CStr) -> Self {
-        // SAFETY: key is NUL-terminated and borrowed for the duration of the copy.
-        let string =
-            unsafe { CFStringCreateWithCString(ptr::null(), key.as_ptr(), kCFStringEncodingUTF8) };
-        assert!(!string.is_null());
-        Self(string.cast())
+    fn text(&self) -> Result<String, ()> {
+        // AX labels can contain embedded NUL. Convert the complete CFString
+        // or reject it so a prefix alone cannot authorize an action.
+        let mut bytes = [0; 511];
+        let mut used = 0;
+        // SAFETY: self owns the CF object. Check its type before using the
+        // string APIs, and pass the exact writable capacity for conversion.
+        unsafe {
+            if CFGetTypeID(self.0) != CFStringGetTypeID() {
+                return Err(());
+            }
+            let value = self.0.cast();
+            let length = CFStringGetLength(value);
+            let capacity = isize::try_from(bytes.len()).map_err(|_| ())?;
+            if length > capacity
+                || CFStringGetBytes(
+                    value,
+                    CFRange::init(0, length),
+                    kCFStringEncodingUTF8,
+                    0,
+                    0,
+                    bytes.as_mut_ptr(),
+                    capacity,
+                    &mut used,
+                ) != length
+            {
+                return Err(());
+            }
+        }
+        let bytes = bytes
+            .get(..usize::try_from(used).map_err(|_| ())?)
+            .ok_or(())?;
+        if bytes.contains(&0) {
+            return Err(());
+        }
+        std::str::from_utf8(bytes)
+            .map(str::to_owned)
+            .map_err(|_| ())
     }
-    fn attr(&self, key: &CStr) -> Result<Option<Self>, ()> {
+    fn attr(&self, key: &NSString) -> Result<Option<Self>, ()> {
         let mut value = ptr::null();
-        let name = Self::name(key);
-        // SAFETY: only called for AX objects. A successful copy transfers ownership.
-        match unsafe { AXUIElementCopyAttributeValue(self.0, name.0.cast(), &mut value) } {
+        // SAFETY: self retains the AX object and the borrowed NSString is
+        // toll-free bridged to CFString. A successful copy transfers ownership.
+        match unsafe {
+            AXUIElementCopyAttributeValue(self.0, ptr::from_ref(key).cast(), &mut value)
+        } {
             0 if !value.is_null() => Ok(Some(Self(value))),
             -25205 | -25212 => Ok(None), // unsupported attribute or no value
             _ => Err(()),
         }
     }
-    fn children(&self, key: &CStr) -> Result<Vec<Self>, ()> {
+    fn children(&self, key: &NSString) -> Result<Vec<Self>, ()> {
         let Some(list) = self.attr(key)? else {
-            return if key == c"AXWindows" {
+            return if key == ns_string!("AXWindows") {
                 Err(())
             } else {
                 Ok(vec![])
@@ -145,19 +154,23 @@ impl Owned {
         }
     }
     fn role(&self) -> Result<String, ()> {
-        self.attr(c"AXRole")?.and_then(|v| text(v.0)).ok_or(())
+        self.attr(ns_string!("AXRole"))?.ok_or(())?.text()
     }
     fn control(&self) -> Result<Control, ()> {
         let mut labels = Vec::new();
-        for key in [c"AXTitle", c"AXDescription", c"AXHelp"] {
-            if let Some(s) = self.attr(key)?.and_then(|v| text(v.0)) {
-                labels.push(s)
+        for key in [
+            ns_string!("AXTitle"),
+            ns_string!("AXDescription"),
+            ns_string!("AXHelp"),
+        ] {
+            if let Some(value) = self.attr(key)? {
+                labels.push(value.text()?);
             }
         }
         classify(labels.iter().map(String::as_str))
     }
     fn available(&self, pid: i32) -> Result<bool, ()> {
-        let enabled = self.attr(c"AXEnabled")?.ok_or(())?;
+        let enabled = self.attr(ns_string!("AXEnabled"))?.ok_or(())?;
         let mut owner = 0;
         let mut actions = ptr::null();
         // SAFETY: AXEnabled must be a CFBoolean. The copied action names
@@ -174,7 +187,9 @@ impl Owned {
             }
             let actions = Owned(actions);
             Ok((0..CFArrayGetCount(actions.0.cast())).any(|i| {
-                text(CFArrayGetValueAtIndex(actions.0.cast(), i)).as_deref() == Some("AXPress")
+                let action = CFArrayGetValueAtIndex(actions.0.cast(), i);
+                !action.is_null()
+                    && CFEqual(action, ptr::from_ref(ns_string!("AXPress")).cast()) != 0
             }))
         }
     }
@@ -195,12 +210,19 @@ fn classify<'a>(labels: impl Iterator<Item = &'a str>) -> Result<Control, ()> {
     let mut unqualified = None;
     for label in labels {
         let label = label.trim().to_ascii_lowercase();
-        let (action, hint) = label.split_once(" (").unwrap_or((&label, ""));
-        let shortcut = hint.trim_end_matches(')').replace(['+', ' '], "");
-        let mic_key = matches!(
-            shortcut.as_str(),
-            "⌘shiftm" | "shift⌘m" | "⇧⌘m" | "⌘⇧m" | "commandshiftm" | "shiftcommandm"
-        );
+        let (action, hint) = label
+            .split_once(" (")
+            .map_or((label.as_str(), None), |(action, hint)| {
+                (action, Some(hint))
+            });
+        let mic_key = hint
+            .and_then(|h| h.strip_suffix(')'))
+            .is_some_and(|shortcut| {
+                matches!(
+                    shortcut.replace(['+', ' '], "").as_str(),
+                    "⌘shiftm" | "shift⌘m" | "⇧⌘m" | "⌘⇧m" | "commandshiftm" | "shiftcommandm"
+                )
+            });
         let control = match action {
             "mute mic" | "mute microphone" | "mute your microphone" => Control::Mic(State::Live),
             "unmute mic" | "unmute microphone" | "unmute your microphone" => {
@@ -209,6 +231,7 @@ fn classify<'a>(labels: impl Iterator<Item = &'a str>) -> Result<Control, ()> {
             "mute" if mic_key => Control::Mic(State::Live),
             "unmute" if mic_key => Control::Mic(State::Muted),
             "leave" | "leave meeting" | "leave call" | "hang up" => Control::Leave,
+            "mute" | "unmute" if hint.is_some() => return Err(()),
             "mute" | "unmute" => {
                 let state = if action == "mute" {
                     State::Live
@@ -226,7 +249,7 @@ fn classify<'a>(labels: impl Iterator<Item = &'a str>) -> Result<Control, ()> {
             }
             _ => continue,
         };
-        if matches!(control, Control::Mic(_)) && !hint.is_empty() && !mic_key {
+        if matches!(control, Control::Mic(_)) && hint.is_some() && !mic_key {
             return Err(());
         }
         if result != Control::Other && result != control {
@@ -289,7 +312,7 @@ fn scan(pid: i32) -> Result<Option<Target>, ()> {
     if unsafe { AXUIElementSetMessagingTimeout(app.0, 0.08) } != 0 {
         return Err(());
     }
-    for window in app.children(c"AXWindows")? {
+    for window in app.children(ns_string!("AXWindows"))? {
         // SAFETY: window owns a checked AX element. The stack owns this extra retain.
         let mut stack = vec![Owned(unsafe { CFRetain(window.0) })];
         let mut leave = false;
@@ -317,7 +340,7 @@ fn scan(pid: i32) -> Result<Option<Target>, ()> {
                 },
                 "AXStaticText" | "AXImage" | "AXTextField" | "AXTextArea" | "AXLink" => {}
                 role => {
-                    let children = node.children(c"AXChildren")?;
+                    let children = node.children(ns_string!("AXChildren"))?;
                     saw_web_area |= role == "AXWebArea" && !children.is_empty();
                     if children.len() + stack.len() > budget {
                         return Err(());
@@ -436,14 +459,43 @@ pub fn toggle(expected: State, still_valid: impl FnOnce() -> bool) -> bool {
         return false;
     }
     LAST.set(Some(last));
-    let press = Owned::name(c"AXPress");
+    let press = ns_string!("AXPress");
     // SAFETY: now and press retain the verified AX control and action string.
-    unsafe { AXUIElementPerformAction(now.mic.0, press.0.cast()) == 0 }
+    unsafe { AXUIElementPerformAction(now.mic.0, ptr::from_ref(press).cast()) == 0 }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn label_decoding_never_recognizes_a_truncated_action() {
+        let decode = |label: &str| {
+            let value = NSString::from_str(label);
+            // SAFETY: NSString bridges to CFString and Owned takes this extra retain.
+            let owned = Owned(unsafe { CFRetain(ptr::from_ref(&*value).cast()) });
+            owned.text().ok()
+        };
+        assert_eq!(decode("Mute (⇧⌘M)").as_deref(), Some("Mute (⇧⌘M)"));
+        assert_eq!(decode("Mute mic\0 participant"), None);
+        assert_eq!(decode(&"x".repeat(511)), Some("x".repeat(511)));
+        assert_eq!(decode(&"x".repeat(512)), None);
+        assert_eq!(decode(&"é".repeat(256)), None);
+    }
+
+    #[test]
+    fn malformed_or_conflicting_mic_hints_do_not_authorize_an_action() {
+        for label in [
+            "Mute mic (",
+            "Mute (⇧⌘M",
+            "Mute (⇧⌘M))",
+            "Mute (participant)",
+        ] {
+            assert!(
+                classify(["Mute mic", label].into_iter()).is_err(),
+                "{label}"
+            );
+        }
+    }
     #[test]
     fn closed_disabled_and_denied_do_not_report_mute() {
         assert_eq!(resolve(Ok(None), true, |_| panic!()), State::Closed);

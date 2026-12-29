@@ -1,12 +1,15 @@
 //! One short-lived PTY per /usage read. Only parsed numbers leave this module.
-use crate::model::{Claude, Window};
+use crate::{
+    cli::Group,
+    model::{Claude, Window},
+};
 use anyhow::{Context, Result, bail, ensure};
 use chrono::{DateTime, Days, NaiveTime, Utc};
-use portable_pty::{Child, CommandBuilder, PtySize, native_pty_system};
+use portable_pty::{CommandBuilder, PtySize, native_pty_system};
 use std::{
     env,
     io::{ErrorKind, Read, Write},
-    os::{fd::BorrowedFd, unix::fs::PermissionsExt},
+    os::fd::BorrowedFd,
     path::PathBuf,
     sync::atomic::{AtomicBool, Ordering},
     thread,
@@ -22,19 +25,11 @@ const BATCH_TIME: Duration = Duration::from_millis(4);
 const PANEL_SETTLE: Duration = Duration::from_millis(800);
 
 pub fn cli() -> Option<PathBuf> {
-    let executable = |path: &PathBuf| {
-        path.is_absolute()
-            && path
-                .metadata()
-                .is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
-    };
-    if let Some(path) = env::var_os("NEO_CLAUDE_PATH") {
-        return Some(PathBuf::from(path)).filter(executable);
-    }
-    env::split_paths(&env::var_os("PATH").unwrap_or_default())
-        .map(|dir| dir.join("claude"))
-        .chain(env::var_os("HOME").map(|home| PathBuf::from(home).join(".local/bin/claude")))
-        .find(executable)
+    crate::cli::find(
+        "claude",
+        "NEO_CLAUDE_PATH",
+        env::var_os("HOME").map(|home| PathBuf::from(home).join(".local/bin/claude")),
+    )
 }
 
 #[derive(Debug, Default, Clone, Copy, PartialEq)]
@@ -74,49 +69,15 @@ pub fn probe(stop: &AtomicBool) -> Result<Probe> {
     ] {
         cmd.env(key, value);
     }
-    run(cmd, stop, Duration::from_secs(20))
+    run(cmd, stop, Duration::from_secs(20), |_| {})
 }
 
-struct Session(Option<Box<dyn Child + Send + Sync>>);
-
-impl Session {
-    fn signal(&self, signal: i32) {
-        if let Some(pid) = self
-            .0
-            .as_ref()
-            .and_then(|c| c.process_id())
-            .filter(|id| *id > 1)
-        {
-            // SAFETY: portable-pty calls setsid before exec. The still-unreaped
-            // child owns this group, so its PID cannot have been reused.
-            unsafe {
-                libc::killpg(pid as i32, signal);
-            }
-        }
-    }
-}
-
-impl Drop for Session {
-    fn drop(&mut self) {
-        thread::sleep(Duration::from_millis(150));
-        self.signal(libc::SIGKILL);
-        let Some(mut child) = self.0.take() else {
-            return;
-        };
-        for _ in 0..20 {
-            if matches!(child.try_wait(), Ok(Some(_))) {
-                return;
-            }
-            thread::sleep(Duration::from_millis(25));
-        }
-        // A slow kernel exit must not stall refreshes or Ctrl-C.
-        thread::spawn(move || {
-            let _ = child.wait();
-        });
-    }
-}
-
-fn run(cmd: CommandBuilder, stop: &AtomicBool, timeout: Duration) -> Result<Probe> {
+fn run(
+    cmd: CommandBuilder,
+    stop: &AtomicBool,
+    timeout: Duration,
+    spawned: impl FnOnce(Option<u32>),
+) -> Result<Probe> {
     // Rust drops locals in reverse declaration order. On Darwin every PTY
     // handle must close before waiting for a child draining terminal output.
     let child;
@@ -139,17 +100,20 @@ fn run(cmd: CommandBuilder, stop: &AtomicBool, timeout: Duration) -> Result<Prob
     // SAFETY: master owns fd until after we duplicate it below.
     let copy = unsafe { BorrowedFd::borrow_raw(fd) }.try_clone_to_owned()?;
     let mut writer = std::fs::File::from(copy);
-    child = Session(Some(
-        pty.slave
-            .spawn_command(cmd)
-            .map_err(|_| anyhow::anyhow!("Claude launch failed"))?,
-    ));
+    let leader = pty
+        .slave
+        .spawn_command(cmd)
+        .map_err(|_| anyhow::anyhow!("Claude launch failed"))?;
+    let pid = leader.process_id();
+    child = Group::new(leader);
+    spawned(pid);
     drop(pty.slave);
     let result = exchange(&mut reader, &mut writer, stop, timeout);
-    child.signal(libc::SIGTERM);
+    child.terminate();
     drop(writer);
     drop(reader);
     drop(pty.master);
+    child.finish(Duration::from_millis(150));
     result
 }
 
@@ -821,16 +785,18 @@ mod tests {
     #[test]
     fn cold_start_without_terminal_or_existing_session() {
         let dir = tempfile::tempdir().unwrap();
+        let mut pid = None;
         let limits = run(
             fake(dir.path()),
             &AtomicBool::new(false),
             Duration::from_secs(3),
+            |id| pid = id,
         )
         .unwrap()
         .limits;
         assert_eq!(limits.five_hour.unwrap().used, 16.);
         assert_eq!(limits.seven_day.unwrap().used, 92.);
-        assert_reaped(&dir);
+        assert_reaped(pid);
     }
 
     #[test]
@@ -839,17 +805,24 @@ mod tests {
         let mut cmd = fake(dir.path());
         cmd.env("NEO_TEST_TIMEOUT", "yes");
         let start = Instant::now();
-        let err = run(cmd, &AtomicBool::new(false), Duration::from_millis(500)).unwrap_err();
+        let mut pid = None;
+        let err = run(
+            cmd,
+            &AtomicBool::new(false),
+            Duration::from_millis(500),
+            |id| pid = id,
+        )
+        .unwrap_err();
         assert!(err.to_string().contains("prompt"));
         assert!(start.elapsed() < Duration::from_secs(3));
-        assert_reaped(&dir);
+        assert_reaped(pid);
     }
 
-    fn assert_reaped(dir: &tempfile::TempDir) {
-        let pid = std::fs::read_to_string(dir.path().join("pid"))
-            .unwrap()
-            .parse::<i32>()
-            .unwrap();
+    fn assert_reaped(pid: Option<u32>) {
+        // Capture at spawn so even a timeout before the shell's first
+        // instruction checks the real child without a readiness-file race.
+        let pid = i32::try_from(pid.expect("spawned CLI PID")).unwrap();
+        assert!(pid > 1);
         // SAFETY: signal 0 only queries whether this child is still present.
         assert_eq!(unsafe { libc::kill(pid, 0) }, -1);
         assert_eq!(

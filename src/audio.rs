@@ -5,9 +5,12 @@ use objc2::rc::Retained;
 use objc2_foundation::{NSString, ns_string};
 use std::{
     cell::{Cell, RefCell},
+    collections::{BTreeMap, BTreeSet},
     ffi::c_void,
-    ptr, thread,
-    time::Duration,
+    ptr,
+    sync::atomic::{AtomicBool, Ordering},
+    thread,
+    time::{Duration, Instant, SystemTime},
 };
 
 #[derive(Debug, Copy, Clone, PartialEq, Eq)]
@@ -23,6 +26,7 @@ pub enum State {
 const SYSTEM: u32 = 1;
 const INPUT: u32 = u32::from_be_bytes(*b"inpt");
 const GLOBAL: u32 = u32::from_be_bytes(*b"glob");
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 #[repr(C)]
 struct Address {
     selector: u32,
@@ -57,8 +61,22 @@ struct Format {
     reserved: u32,
 }
 
+type Listener = extern "C" fn(u32, u32, *const Address, *mut c_void) -> i32;
+
 #[link(name = "CoreAudio", kind = "framework")]
 unsafe extern "C" {
+    fn AudioObjectAddPropertyListener(
+        id: u32,
+        addr: &Address,
+        listener: Listener,
+        context: *mut c_void,
+    ) -> i32;
+    fn AudioObjectRemovePropertyListener(
+        id: u32,
+        addr: &Address,
+        listener: Listener,
+        context: *mut c_void,
+    ) -> i32;
     fn AudioObjectGetPropertyDataSize(
         id: u32,
         addr: &Address,
@@ -168,6 +186,7 @@ enum Write {
     Unchanged,
     Sent,
     Failed,
+    Cancelled,
 }
 
 impl Control {
@@ -191,16 +210,17 @@ impl Control {
             muted,
         })
     }
-    fn apply(self, mute: bool, still_valid: &impl Fn() -> bool) -> Write {
-        let Some(current) = Self::inspect(self.device, self.element) else {
+    fn apply(self, mute: bool, still_valid: impl FnOnce() -> bool) -> Write {
+        let current = Self::inspect(self.device, self.element);
+        // The HAL checks above can block, even across a sleep.
+        if !still_valid() {
+            return Write::Cancelled;
+        }
+        let Some(current) = current else {
             return Write::Failed;
         };
         if current.muted == mute {
             return Write::Unchanged;
-        }
-        // The HAL checks above can block, even across a sleep.
-        if !still_valid() {
-            return Write::Failed;
         }
         let value = u32::from(mute);
         // SAFETY: kAudioDevicePropertyMute accepts a UInt32, borrowed for this call.
@@ -266,10 +286,10 @@ struct Snapshot {
 
 impl Snapshot {
     fn collect() -> Self {
-        Self::collect_with_exclusions().0
+        Self::discover(|_, _| {}).0
     }
 
-    fn collect_with_exclusions() -> (Self, usize) {
+    fn discover(mut watch: impl FnMut(u32, Address)) -> (Self, usize) {
         let mut result = Self::default();
         let mut ignored = 0;
         let Some(devices) = ids(SYSTEM, Address::new(b"dev#", GLOBAL, 0)) else {
@@ -278,6 +298,8 @@ impl Snapshot {
         };
         for device in devices {
             let streams = ids(device, Address::new(b"stm#", INPUT, 0));
+            // An output-only device can acquire an input without changing dev#.
+            watch(device, Address::new(b"stm#", INPUT, 0));
             if streams.as_ref().is_some_and(Vec::is_empty) {
                 continue;
             }
@@ -286,6 +308,14 @@ impl Snapshot {
             }) {
                 ignored += 1;
                 continue;
+            }
+            watch(device, Address::new(b"livn", GLOBAL, 0));
+            watch(device, Address::new(b"ctrl", GLOBAL, 0));
+            if let Some(streams) = &streams {
+                for &stream in streams {
+                    watch(stream, Address::new(b"schn", GLOBAL, 0));
+                    watch(stream, Address::new(b"sfmt", GLOBAL, 0));
+                }
             }
             let missing = match streams {
                 Some(streams) if scalar(device, &Address::new(b"livn", GLOBAL, 0)) == Some(1) => {
@@ -442,6 +472,169 @@ pub fn state() -> State {
     observe(Snapshot::collect())
 }
 
+// The single live microphone worker owns all registrations. HAL may call
+// back during teardown, so never pass it a pointer into worker state.
+static CHANGED: AtomicBool = AtomicBool::new(false);
+
+extern "C" fn changed(_: u32, _: u32, _: *const Address, _: *mut c_void) -> i32 {
+    CHANGED.store(true, Ordering::Release);
+    0
+}
+
+// A service restart invalidates HAL registrations. A device-list change
+// can also recycle IDs before we next observe the list. Neither callback
+// touches worker memory or calls back into HAL.
+static INVALIDATED: AtomicBool = AtomicBool::new(false);
+
+extern "C" fn invalidated(_: u32, _: u32, _: *const Address, _: *mut c_void) -> i32 {
+    INVALIDATED.store(true, Ordering::Release);
+    0
+}
+
+pub fn current() -> bool {
+    !INVALIDATED.load(Ordering::Acquire)
+}
+
+type Property = (u32, Address);
+
+fn register((id, addr): Property, add: bool) -> bool {
+    let callback: Listener = if id == SYSTEM { invalidated } else { changed };
+    // SAFETY: HAL copies the address. Both callbacks have static lifetime,
+    // with the same null client data for registration and removal.
+    unsafe {
+        let update = if add {
+            AudioObjectAddPropertyListener
+        } else {
+            AudioObjectRemovePropertyListener
+        };
+        update(id, &addr, callback, ptr::null_mut()) == 0
+    }
+}
+
+#[derive(Default)]
+struct Subscriptions {
+    active: BTreeSet<Property>,
+    failed: BTreeMap<Property, Instant>,
+}
+
+impl Subscriptions {
+    fn sync(
+        &mut self,
+        wanted: &BTreeSet<Property>,
+        now: Instant,
+        mut update: impl FnMut(Property, bool) -> bool,
+    ) -> bool {
+        self.active.retain(|&pair| {
+            if wanted.contains(&pair) {
+                return true;
+            }
+            // A disconnected device may already be gone.
+            update(pair, false);
+            false
+        });
+        self.failed.retain(|p, _| wanted.contains(p));
+        for &pair in wanted {
+            if self.active.contains(&pair) || self.failed.get(&pair).is_some_and(|at| now < *at) {
+                continue;
+            }
+            if update(pair, true) {
+                self.active.insert(pair);
+                self.failed.remove(&pair);
+                // Close the discovery/registration race on the next tick.
+                CHANGED.store(true, Ordering::Release);
+            } else {
+                if self.failed.is_empty() {
+                    eprintln!("Core Audio notification unavailable. Using full microphone scans.");
+                }
+                self.failed.insert(pair, now + Duration::from_secs(30));
+            }
+        }
+        self.failed.is_empty()
+    }
+}
+
+#[derive(Default)]
+pub struct Watcher {
+    listeners: Subscriptions,
+    verified: Option<(SystemTime, u64, State)>,
+}
+
+impl Watcher {
+    fn invalidate(&mut self, update: impl FnMut(Property, bool) -> bool) {
+        self.listeners
+            .sync(&BTreeSet::new(), Instant::now(), update);
+        self.verified = None;
+        reset();
+    }
+
+    fn recheck(
+        &self,
+        now: SystemTime,
+        read_mute: impl Fn(&Control) -> Option<u32>,
+    ) -> Option<State> {
+        let (start, devices, state) = self.verified?;
+        // Do not renew a muted indication indefinitely from known controls.
+        // Leave headroom for the next one-second display frame.
+        let ttl = match state {
+            State::Muted | State::PartialMuted => Duration::from_millis(800),
+            _ => Duration::from_secs(4),
+        };
+        if devices != generation() || now.duration_since(start).ok()? >= ttl {
+            return None;
+        }
+        // Even a driver that silently drops a mute event must not leave the
+        // displayed state stale. Only skip topology and identity discovery.
+        LAST.with_borrow(|last| {
+            last.as_ref()?
+                .controls
+                .iter()
+                .all(|c| read_mute(c) == Some(u32::from(c.muted)))
+                .then_some(state)
+        })
+    }
+
+    pub fn poll(&mut self, force: bool) -> State {
+        let now = SystemTime::now();
+        // Consume before scanning so events during a scan survive to the next tick.
+        if INVALIDATED.swap(false, Ordering::AcqRel) {
+            self.invalidate(register);
+        }
+        let dirty = CHANGED.swap(false, Ordering::AcqRel);
+        if !dirty
+            && !force
+            && let Some(state) = self.recheck(now, |c| scalar(c.device, &Address::mute(c.element)))
+        {
+            return state;
+        }
+        let mut wanted = BTreeSet::from([
+            (SYSTEM, Address::new(b"srst", GLOBAL, 0)),
+            (SYSTEM, Address::new(b"dev#", GLOBAL, 0)),
+        ]);
+        let (snapshot, _) = Snapshot::discover(|id, addr| {
+            wanted.insert((id, addr));
+        });
+        wanted.extend(
+            snapshot
+                .controls
+                .iter()
+                .map(|c| (c.device, Address::mute(c.element))),
+        );
+        let enumerated = !snapshot.inputs.is_empty() || snapshot.unknown == 0;
+        let armed = enumerated && self.listeners.sync(&wanted, Instant::now(), register);
+        let state = observe(snapshot);
+        // If a driver rejects a listener, keep the original full scan cadence.
+        self.verified = armed.then_some((now, generation(), state));
+        state
+    }
+}
+
+impl Drop for Watcher {
+    fn drop(&mut self) {
+        self.listeners
+            .sync(&BTreeSet::new(), Instant::now(), register);
+    }
+}
+
 fn observe(now: Snapshot) -> State {
     let state = PARTIAL.with_borrow_mut(|partial| {
         if partial.as_ref() == Some(&now) {
@@ -485,7 +678,7 @@ fn transport(device: u32) -> &'static str {
 }
 
 pub fn diagnose() {
-    let (snapshot, ignored) = Snapshot::collect_with_exclusions();
+    let (snapshot, ignored) = Snapshot::discover(|_, _| {});
     println!(
         "Core Audio: {} monitored, {} unknown or incomplete ({:?})",
         snapshot.inputs.len(),
@@ -524,27 +717,63 @@ pub fn set(expected: State, mute: bool, still_valid: impl Fn() -> bool) -> bool 
     // A failing device must not prevent the remaining inputs from being muted.
     let mut writes = Vec::with_capacity(before.controls.len());
     for control in &before.controls {
-        if !mute
-            && !before.inputs.iter().any(|i| {
-                i.device == control.device && i.uid.is_some() && i.uid == Uid::get(control.device)
-            })
-        {
+        if !still_valid() {
             return false;
         }
-        writes.push(control.apply(mute, &still_valid));
+        let write = control.apply(mute, || {
+            // Validate the device identity after the blocking control lookup,
+            // as close as possible to the actual unmute.
+            let authorized = mute
+                || before.inputs.iter().any(|i| {
+                    i.device == control.device
+                        && i.uid.is_some()
+                        && i.uid == Uid::get(control.device)
+                });
+            authorized && still_valid()
+        });
+        if write == Write::Cancelled {
+            return false;
+        }
+        writes.push(write);
     }
+    readback(
+        &before,
+        mute,
+        &writes,
+        still_valid,
+        || thread::sleep(READBACK_DELAY),
+        Snapshot::collect,
+    )
+}
+
+fn readback(
+    before: &Snapshot,
+    mute: bool,
+    writes: &[Write],
+    still_valid: impl Fn() -> bool,
+    mut wait: impl FnMut(),
+    mut collect: impl FnMut() -> Snapshot,
+) -> bool {
     // Drivers may apply writes asynchronously. Only read back; never reissue.
-    for _ in 0..6 {
-        thread::sleep(READBACK_DELAY);
-        let after = Snapshot::collect();
-        if after.confirmed(&before, mute) {
+    if !still_valid() {
+        return false;
+    }
+    for remaining in (0..6).rev() {
+        wait();
+        if !still_valid() {
+            return false;
+        }
+        let after = collect();
+        if !still_valid() {
+            return false;
+        }
+        if after.confirmed(before, mute) {
             observe(after);
             return !writes.contains(&Write::Failed);
         }
-    }
-    let after = Snapshot::collect();
-    if mute && after.partial_mute(&before, &writes) {
-        PARTIAL.set(Some(after));
+        if remaining == 0 && mute && after.partial_mute(before, writes) {
+            PARTIAL.set(Some(after));
+        }
     }
     false
 }
@@ -567,6 +796,154 @@ mod tests {
                 .collect(),
         }
     }
+    #[test]
+    fn subscription_failure_backs_off_and_recovery_clears_the_deadline() {
+        let mut subscriptions = Subscriptions::default();
+        let now = Instant::now();
+        let wanted = BTreeSet::from([(42, Address::mute(0))]);
+        assert!(!subscriptions.sync(&wanted, now, |_, add| !add));
+        assert!(!subscriptions.sync(&wanted, now + Duration::from_secs(29), |_, _| panic!()));
+        assert!(subscriptions.sync(&wanted, now + Duration::from_secs(30), |_, add| add));
+        assert!(subscriptions.sync(&wanted, now, |_, _| panic!()));
+        assert!(subscriptions.sync(&BTreeSet::new(), now, |_, add| !add));
+        assert!(subscriptions.active.is_empty());
+    }
+
+    #[test]
+    fn restart_rearms_reused_ids_and_forgets_the_old_mute_generation() {
+        let start = SystemTime::now();
+        let mut watcher = Watcher::default();
+        let wanted = BTreeSet::from([(42, Address::mute(0))]);
+        watcher.listeners.sync(&wanted, Instant::now(), |_, _| true);
+        let state = observe(snapshot(&[true], 0));
+        let old = generation();
+        watcher.verified = Some((start, old, state));
+        watcher.invalidate(|_, add| !add);
+        assert!(watcher.verified.is_none());
+        assert!(watcher.listeners.active.is_empty());
+        assert!(LAST.with_borrow(Option::is_none));
+        let mut calls = Vec::new();
+        watcher.listeners.sync(&wanted, Instant::now(), |p, add| {
+            calls.push((p.0, add));
+            true
+        });
+        assert_eq!(calls, [(42, true)]);
+        watcher.invalidate(|_, _| true);
+        observe(snapshot(&[true], 0));
+        assert_ne!(old, generation());
+        reset();
+    }
+
+    #[test]
+    fn missed_input_or_channel_addition_cannot_extend_muted_confidence() {
+        let start = SystemTime::now();
+        for unknown in [0, 1] {
+            let state = observe(snapshot(&[true], unknown));
+            let mut watcher = Watcher::default();
+            watcher.verified = Some((start, generation(), state));
+            let actual = snapshot(&[true, false], unknown);
+            assert_eq!(actual.state(), State::Mixed);
+            assert_eq!(
+                watcher.recheck(start + Duration::from_millis(400), |_| Some(1)),
+                Some(state)
+            );
+            assert_eq!(
+                watcher.recheck(start + Duration::from_millis(800), |_| Some(1)),
+                None
+            );
+            assert!(!LAST.with_borrow(|s| actual.authorized(s.as_ref().unwrap(), state, false)));
+            reset();
+        }
+    }
+
+    #[test]
+    fn recheck_requires_fresh_topology_and_matching_mute_values() {
+        let start = SystemTime::now();
+        let state = observe(snapshot(&[true, false], 0));
+        let mut watcher = Watcher::default();
+        let same = |c: &Control| Some(u32::from(c.muted));
+        assert_eq!(watcher.recheck(start, same), None);
+        watcher.verified = Some((start, generation(), state));
+        assert_eq!(watcher.recheck(start, same), Some(State::Mixed));
+        assert_eq!(watcher.recheck(start, |_| None), None);
+        assert_eq!(watcher.recheck(start, |_| Some(1)), None);
+        assert_eq!(watcher.recheck(start + Duration::from_secs(4), same), None);
+        assert_eq!(watcher.recheck(start - Duration::from_secs(1), same), None);
+        observe(snapshot(&[true], 0));
+        assert_eq!(watcher.recheck(start, same), None);
+        reset();
+    }
+
+    #[test]
+    #[ignore = "read-only check against the current Mac's Core Audio devices"]
+    fn live_listeners() {
+        let mut watcher = Watcher::default();
+        watcher.poll(false);
+        assert!(watcher.verified.is_some());
+        let count = watcher.listeners.active.len();
+        assert!(count > 0);
+        watcher.poll(false);
+        let start = watcher.verified.unwrap().0;
+        assert_eq!(watcher.listeners.active.len(), count);
+        thread::sleep(Duration::from_millis(20));
+        watcher.poll(false);
+        assert_eq!(watcher.verified.unwrap().0, start);
+        changed(0, 0, ptr::null(), ptr::null_mut());
+        watcher.poll(false);
+        assert!(watcher.verified.unwrap().0 > start);
+        let previous = generation();
+        invalidated(0, 0, ptr::null(), ptr::null_mut());
+        assert!(!current());
+        watcher.poll(false);
+        assert!(watcher.verified.is_some());
+        assert_ne!(generation(), previous);
+        assert_eq!(watcher.listeners.active.len(), count);
+        eprintln!(
+            "Verified {count} Core Audio listeners, including re-registration after simulated invalidation"
+        );
+    }
+
+    #[test]
+    fn cancelled_readback_stops_before_hal_poll_or_publication() {
+        let before = snapshot(&[false], 0);
+        for cancel_while_waiting in [true, false] {
+            reset();
+            let valid = Cell::new(true);
+            assert!(!readback(
+                &before,
+                true,
+                &[Write::Sent],
+                || valid.get(),
+                || valid.set(!cancel_while_waiting),
+                || {
+                    assert!(valid.replace(false), "polled after cancellation");
+                    snapshot(&[true], 0)
+                }
+            ));
+            assert!(LAST.take().is_none());
+            assert!(PARTIAL.take().is_none());
+        }
+    }
+
+    #[test]
+    fn partial_readback_uses_the_last_delayed_sample() {
+        reset();
+        let mut reads = 0;
+        assert!(!readback(
+            &snapshot(&[false, false], 0),
+            true,
+            &[Write::Sent, Write::Failed],
+            || true,
+            || {},
+            || {
+                reads += 1;
+                snapshot(&[reads == 6, false], 0)
+            }
+        ));
+        assert_eq!(reads, 6);
+        assert!(PARTIAL.take().is_some());
+    }
+
     #[test]
     fn only_teams_virtual_audio_is_excluded() {
         let teams = || Some(NSString::from_str(TEAMS_AUDIO));

@@ -1,9 +1,7 @@
 use super::Config;
-use crate::render::ORANGE;
+use crate::{cache, render::ORANGE};
 use std::{
-    fs,
     io::{Read, Write},
-    os::unix::fs::OpenOptionsExt,
     path::PathBuf,
 };
 use tempfile::NamedTempFile;
@@ -54,41 +52,37 @@ impl Led {
 #[derive(Default, Clone)]
 pub(super) struct History {
     dirty: bool,
-    path: Option<PathBuf>,
+    dir: Option<PathBuf>,
     last: i64,
     active: Option<(i64, i64)>,
 }
 
 impl History {
     pub fn load() -> Self {
-        let Ok(dir) = crate::cache::directory() else {
-            return Self::default();
-        };
-        Self::in_dir(dir).unwrap_or_else(|_| {
-            eprintln!("Calendar reminder cache unavailable. Using memory only.");
-            Self::default()
-        })
+        cache::directory()
+            .and_then(Self::in_dir)
+            .unwrap_or_else(|_| {
+                eprintln!("Calendar reminder cache unavailable. Using memory only.");
+                Self::default()
+            })
     }
 
     pub(super) fn in_dir(dir: PathBuf) -> anyhow::Result<Self> {
-        crate::cache::create_dir(&dir)?;
-        let path = dir.join("calendar-reminder");
-        let mut bytes = [0; 8];
-        let last = match fs::File::options()
-            .read(true)
-            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
-            .open(&path)
-        {
-            Ok(mut file) if file.metadata()?.is_file() => {
-                file.read_exact(&mut bytes)?;
-                i64::from_be_bytes(bytes)
-            }
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => 0,
-            _ => anyhow::bail!("invalid calendar reminder cache"),
+        cache::create_dir(&dir)?;
+        let last = if let Some(mut file) = cache::open_optional(&dir.join("calendar-reminder"))? {
+            anyhow::ensure!(
+                file.metadata()?.len() == 8,
+                "invalid calendar reminder cache"
+            );
+            let mut bytes = [0; 8];
+            file.read_exact(&mut bytes)?;
+            i64::from_be_bytes(bytes)
+        } else {
+            0
         };
         Ok(Self {
             dirty: false,
-            path: Some(path),
+            dir: Some(dir),
             last,
             active: None,
         })
@@ -99,18 +93,24 @@ impl History {
     }
 
     pub fn save(&self) -> std::io::Result<()> {
-        if let Some(path) = &self.path {
-            let mut tmp = NamedTempFile::new_in(path.parent().unwrap())?;
+        if let Some(dir) = &self.dir {
+            cache::open_dir(dir)?;
+            let mut tmp = NamedTempFile::new_in(dir)?;
             tmp.write_all(&self.last.to_be_bytes())?;
-            tmp.persist(path)?;
+            tmp.persist(dir.join("calendar-reminder"))?;
         }
         Ok(())
     }
 
     pub fn tick(&mut self, start: Option<i64>, now: i64, cfg: &Config) -> Option<(i64, i64)> {
+        // A corrupt watermark or a corrected clock must not silence future reminders.
+        if self.last > now {
+            self.last = 0;
+            self.active = None;
+        }
         self.active = self
             .active
-            .filter(|&(s, end)| start == Some(s) && now < end && now < s && now >= self.last);
+            .filter(|&(s, end)| start == Some(s) && now < end && now < s);
         if cfg.infobar
             && let Some(s) = start
             && now < s

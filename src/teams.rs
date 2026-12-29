@@ -155,6 +155,13 @@ impl ScanSchedule {
         state
     }
 
+    fn delay(&self, now: SystemTime, pending: bool) -> Duration {
+        let normal = Duration::from_millis(if pending { 100 } else { 400 });
+        self.retry
+            .and_then(|(start, ttl)| ttl.checked_sub(now.duration_since(start).ok()?))
+            .map_or(normal, |remaining| remaining.min(normal))
+    }
+
     fn completed(&mut self, state: State, start: SystemTime, elapsed: Duration) {
         self.last = state;
         self.retry = if state == State::Unknown {
@@ -165,19 +172,25 @@ impl ScanSchedule {
             self.failures = 0;
             // Keep a slow but successful result for at most 1.5 s from
             // scan start. Continue sampling local inputs in the meantime.
-            (elapsed >= native::SCAN_BUDGET / 2).then_some((start, Duration::from_millis(1500)))
+            if elapsed >= native::SCAN_BUDGET / 2 {
+                Some((start, Duration::from_millis(1500)))
+            } else if matches!(state, State::Closed | State::Idle) {
+                Some((start, Duration::from_secs(1)))
+            } else {
+                None
+            }
         };
     }
 }
 
 impl Sample {
-    fn collect(scan: impl FnOnce() -> State) -> Self {
+    fn collect(scan: impl FnOnce() -> State, inputs: impl FnOnce() -> Inputs) -> Self {
         // Count time blocked in native calls, including a sleep mid-scan.
         let sampled = SystemTime::now();
         let reading = Reading {
             state: scan(),
             generation: native::generation(),
-            inputs: audio::state(),
+            inputs: inputs(),
             devices: audio::generation(),
         };
         Self { reading, sampled }
@@ -202,6 +215,8 @@ impl Press {
 }
 
 pub struct Controller {
+    // This cache is only assigned whole samples. A panic while holding the
+    // lock stops all live workers via StopOnPanic, so propagate poisoning.
     latest: Mutex<Sample>,
     tx: SyncSender<Press>,
 }
@@ -341,55 +356,64 @@ impl Gate {
 
 pub fn run(controller: &Controller, rx: Receiver<Press>, activity: &crate::live::Activity) {
     let enabled = enabled();
-    let mut gate = Gate::default();
-    let mut previous = None;
-    let mut scans = ScanSchedule::default();
     while let Some(session) = activity.wait() {
-        if previous.replace(session) != Some(session) {
-            // No current sample exists yet. Forget any queued press, pending
-            // confirmation and thread-local device history from before USB loss.
-            let _ = rx.try_recv();
-            gate = Gate::default();
-            audio::reset();
-            native::reset();
-            scans = ScanSchedule::default();
-        }
-        let actual = Sample::collect(|| {
-            if enabled {
-                scans.poll(SystemTime::now(), || native::state(true))
-            } else {
-                State::Unknown
-            }
-        });
-        {
-            let mut latest = controller.latest.lock().unwrap();
-            if !activity.current(session) {
-                continue;
-            }
-            *latest = Sample {
-                reading: gate.update(actual.reading, Instant::now()),
-                ..actual
-            };
-        }
-        let delay = if gate.pending.is_some() { 100 } else { 400 };
-        if let Ok(press) = rx.recv_timeout(Duration::from_millis(delay))
-            && activity.current(session)
-        {
-            scans = ScanSchedule::default();
-            let still_valid = || activity.current(session) && press.fresh(SystemTime::now());
-            gate.dispatch(
-                controller,
-                press,
-                actual,
-                || Sample::collect(|| native::state(enabled)),
-                |inputs, mute| still_valid() && audio::set(inputs, mute, still_valid),
-                |state| {
-                    enabled
-                        && native::toggle(state, || {
-                            (state == State::Live || audio::still_live()) && still_valid()
-                        })
+        // Drop registrations while dark or disconnected. Never carry a queued
+        // press, pending confirmation or device history into the next session.
+        let _ = rx.try_recv();
+        let mut gate = Gate::default();
+        audio::reset();
+        native::reset();
+        let mut scans = ScanSchedule::default();
+        let mut watcher = audio::Watcher::default();
+        let mut pressed = false;
+        while activity.current(session) {
+            let actual = Sample::collect(
+                || {
+                    if enabled {
+                        scans.poll(SystemTime::now(), || native::state(true))
+                    } else {
+                        State::Unknown
+                    }
                 },
+                || watcher.poll(pressed || gate.pending.is_some()),
             );
+            pressed = false;
+            // Updating pending confirmation can write to stderr. Keep that I/O
+            // outside the dashboard's sample lock.
+            let reading = gate.update(actual.reading, Instant::now());
+            {
+                let mut latest = controller.latest.lock().unwrap();
+                if !activity.current(session) {
+                    continue;
+                }
+                *latest = Sample { reading, ..actual };
+            }
+            let delay = scans.delay(SystemTime::now(), gate.pending.is_some());
+            if let Ok(press) = rx.recv_timeout(delay)
+                && activity.current(session)
+            {
+                pressed = true;
+                scans = ScanSchedule::default();
+                let still_valid = || {
+                    audio::current() && activity.current(session) && press.fresh(SystemTime::now())
+                };
+                gate.dispatch(
+                    controller,
+                    press,
+                    actual,
+                    || Sample::collect(|| native::state(enabled), audio::state),
+                    |inputs, mute| still_valid() && audio::set(inputs, mute, still_valid),
+                    |state| {
+                        enabled
+                            && still_valid()
+                            && native::toggle(state, || {
+                                still_valid()
+                                    && (state == State::Live
+                                        || (audio::still_live() && still_valid()))
+                            })
+                    },
+                );
+            }
         }
     }
 }
@@ -456,6 +480,30 @@ mod tests {
                     assert!(mode.filter(actual).is_none());
                 }
             }
+        }
+    }
+
+    #[test]
+    fn idle_teams_scans_slow_down_until_a_call_starts() {
+        for state in [State::Idle, State::Closed] {
+            let mut scans = ScanSchedule::default();
+            let start = SystemTime::now();
+            scans.completed(state, start, Duration::ZERO);
+            assert_eq!(
+                scans.poll(start + Duration::from_millis(800), || panic!()),
+                state
+            );
+            let mut tick = start;
+            for expected in [400, 400, 200] {
+                assert_eq!(scans.poll(tick, || panic!()), state);
+                let wait = scans.delay(tick, false);
+                assert_eq!(wait, Duration::from_millis(expected));
+                tick += wait;
+            }
+            let later = tick;
+            assert_eq!(later, start + Duration::from_secs(1));
+            assert_eq!(scans.poll(later, || State::Live), State::Live);
+            assert_eq!(scans.poll(later, || State::Muted), State::Muted);
         }
     }
 

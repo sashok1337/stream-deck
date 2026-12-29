@@ -90,3 +90,21 @@ fn cache_must_be_a_private_directory() {
             .success()
     );
 }
+
+#[test]
+fn helper_does_not_replace_an_unreadable_existing_cache() {
+    let root = tempdir().unwrap();
+    let dir = root.path().join("cache");
+    let input = json!({"rate_limits":{"five_hour":{"used_percentage":2,"resets_at":Utc::now().timestamp()+3600}}});
+    run(&dir, &input);
+    let path = dir.join("claude.json");
+    let original = dir.join("original");
+    fs::rename(&path, &original).unwrap();
+    symlink(&original, &path).unwrap();
+    assert!(
+        !invoke(&dir, &serde_json::to_vec(&input).unwrap())
+            .status
+            .success()
+    );
+    assert!(path.is_symlink());
+}

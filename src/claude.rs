@@ -188,7 +188,15 @@ fn save(dir: &Path, incoming: Claude, source: Source) -> Result<()> {
             Err(e) => return Err(e.into()),
         }
     }
-    let old = load(dir).unwrap_or_default();
+    // Replace expired or malformed data, but do not erase a valid sibling
+    // window if the existing cache cannot be opened or read.
+    cache::verify_lock(&lock, cache::open_dir(dir)?)?;
+    let old = match cache::open_optional(&dir.join(FILE))? {
+        Some(file) if file.metadata()?.len() <= MAX_CACHE => {
+            decode(&bounded(file, MAX_CACHE)?).unwrap_or_default()
+        }
+        _ => Claude::default(),
+    };
     let mut data = old;
     merge_limits(&mut data, incoming, source);
     if data != old {
@@ -238,7 +246,7 @@ pub fn monitor(
     let mut revision = None;
     let cache_dir = directory().ok();
     let mut previous = Utc::now().timestamp();
-    while activity.wait().is_some() {
+    while let Some(session) = activity.wait() {
         if let Some(dir) = &cache_dir
             && let Ok(Some(data)) = changed(dir, &mut revision)
         {
@@ -282,7 +290,7 @@ pub fn monitor(
             }
         }
         previous = Utc::now().timestamp();
-        thread::park_timeout(Duration::from_secs(1));
+        activity.wait_for_tick(session, Duration::from_secs(2));
     }
 }
 
@@ -359,6 +367,23 @@ mod tests {
         let mut reader = input.as_slice();
         assert!(bounded(&mut reader, MAX_CACHE).is_err());
         assert_eq!(input.len() - reader.len(), MAX_CACHE as usize + 1);
+    }
+
+    #[test]
+    fn oversized_cache_is_repaired_on_the_next_valid_update() {
+        let root = tempfile::tempdir().unwrap();
+        let dir = root.path().join("neo");
+        cache::create_dir(&dir).unwrap();
+        let file = NamedTempFile::new_in(&dir).unwrap();
+        file.as_file().set_len(MAX_CACHE + 1).unwrap();
+        file.persist(dir.join(FILE)).unwrap();
+        let now = Utc::now().timestamp_millis();
+        let data = Claude {
+            five_hour: Window::new(1., now / 1000 + 500, now),
+            seven_day: None,
+        };
+        save(&dir, data, Source::Helper).unwrap();
+        assert_eq!(load(&dir).unwrap(), data);
     }
 
     #[test]

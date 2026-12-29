@@ -30,6 +30,7 @@ objc2-event-kit = "0.3"
 objc2-foundation = "0.3"
 html-escape = "0.2"
 objc2-app-kit = { version = "0.3", default-features = false, features = ["std", "NSWorkspace", "NSRunningApplication", "block2", "libc"] }
+objc2-core-graphics = { version = "0.3", default-features = false, features = ["std", "CGDirectDisplay", "CGDisplayConfiguration", "CGEventSource", "CGEventTypes", "libc"] }
 
 [dev-dependencies]
 chrono-tz = "0.10"

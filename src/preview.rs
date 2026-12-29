@@ -233,7 +233,12 @@ mod tests {
         );
         let lcd = render::clock(&fonts, time);
         assert!(keys.iter().all(|k| k.dimensions() == (96, 96)));
-        assert!(keys[4..].iter().all(|k| k.as_raw().iter().all(|v| *v == 0)));
+        assert!(
+            keys[4..7]
+                .iter()
+                .all(|k| k.as_raw().iter().all(|v| *v == 0))
+        );
+        assert!(keys[7].as_raw().iter().any(|v| *v != 0));
         for img in keys.iter().map(AsRef::as_ref).chain([&lcd]) {
             let proof = device::proof(img, img.width() == 248).unwrap();
             assert_eq!(img.dimensions(), proof.dimensions());

@@ -1,7 +1,6 @@
 # Synthetic CLI for tests only. No shell is used by the dashboard.
 set -eu
 [[ -t 0 && -t 1 ]]
-printf '%s' "$$" > pid
 if [[ ${NEO_TEST_TIMEOUT:-} = yes ]]; then
     trap '' TERM
     exec sleep 8

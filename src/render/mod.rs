@@ -30,6 +30,32 @@ fn key(color: Color) -> RgbImage {
     RgbImage::from_pixel(96, 96, Rgb(color))
 }
 
+fn sleep_key(fonts: &Fonts) -> RgbImage {
+    let mut img = key(BLACK);
+    for (i, j, px) in img.enumerate_pixels_mut() {
+        let x = i as f32 + 0.5;
+        let y = j as f32 + 0.5;
+        let moon = 26.5 - (x - 47.).hypot(y - 36.);
+        let cutout = (x - 59.).hypot(y - 24.) - 23.;
+        blend(px, [151, 174, 255], moon.min(cutout).clamp(0., 1.));
+        for (cx, cy, radius) in [(56., 25., 8.), (70., 14., 4.5)] {
+            let dx = (x - cx).abs();
+            let dy = (y - cy).abs();
+            let star = radius - dx.max(dy) - 2. * dx.min(dy);
+            blend(px, WHITE, (star * 0.6 + 0.5).clamp(0., 1.));
+        }
+    }
+    label(
+        &mut img,
+        &fonts.bold,
+        "Sleep",
+        [6, 73, 84, 15],
+        WHITE,
+        false,
+    );
+    img
+}
+
 fn graph_y(percent: f32) -> f32 {
     90. - percent.clamp(0., 100.) * 0.26
 }
@@ -55,12 +81,14 @@ fn graph(img: &mut RgbImage, history: &History) {
             if d >= 0. && y <= 90 {
                 *px = Rgb([0x20, 0x4f, 0x2a]);
             }
-            blend(px, [0x3c, 0xd1, 0x5d], (1.45 - d.abs()).clamp(0., 1.));
+            if d.abs() < 1.45 {
+                blend(px, [0x3c, 0xd1, 0x5d], (1.45 - d.abs()).min(1.));
+            }
         }
     }
 }
 
-fn meter(fonts: &Fonts, heading: &str, value: &str, history: &History, height: u32) -> RgbImage {
+fn meter_labels(fonts: &Fonts, heading: &str, value: &str, height: u32) -> RgbImage {
     let mut img = key([0x17; 3]);
     let width = if heading.starts_with("RAM ") { 74 } else { 28 };
     label(
@@ -79,8 +107,37 @@ fn meter(fonts: &Fonts, heading: &str, value: &str, history: &History, height: u
         WHITE,
         false,
     );
-    graph(&mut img, history);
     img
+}
+
+// Rounded CPU values often recur. Keep the most recent clean backgrounds
+// at the front and always draw the current history on a copy.
+#[derive(Default)]
+struct Meter<const N: usize> {
+    labels: Vec<((String, String), RgbImage)>,
+}
+
+impl<const N: usize> Meter<N> {
+    fn draw(
+        &mut self,
+        fonts: &Fonts,
+        labels: (String, String),
+        history: &History,
+        height: u32,
+    ) -> Arc<RgbImage> {
+        if let Some(i) = self.labels.iter().position(|(key, _)| *key == labels) {
+            self.labels[..=i].rotate_right(1);
+        } else {
+            if self.labels.len() == N {
+                self.labels.pop();
+            }
+            let background = meter_labels(fonts, &labels.0, &labels.1, height);
+            self.labels.insert(0, (labels, background));
+        }
+        let mut img = self.labels[0].1.clone();
+        graph(&mut img, history);
+        Arc::new(img)
+    }
 }
 
 #[derive(PartialEq)]
@@ -203,10 +260,13 @@ fn weekly_only(fonts: &Fonts, limits: Limits, now: i64) -> RgbImage {
 // generation, Teams state and launch target, even on a cache hit.
 #[derive(Default)]
 pub struct KeyCache {
+    cpu: Meter<8>,
+    ram: Meter<1>,
     codex: CodexKey,
     claude: Option<([Bar; 2], Arc<RgbImage>)>,
     mic: Option<(crate::audio::State, Arc<RgbImage>)>,
     meeting: Option<(crate::calendar::View, Arc<RgbImage>)>,
+    sleep: Option<Arc<RgbImage>>,
 }
 
 fn cached<T: PartialEq>(
@@ -234,7 +294,6 @@ pub fn keys(
         .samples()
         .back()
         .map_or_else(|| "--".into(), |v| format!("{v:.0}%"));
-    let (ram, used) = metrics.ram_text();
     let (mic, event) = match bottom {
         Some((inputs, view)) => (
             cached(&mut cache.mic, inputs, |s| microphone(fonts, *s)).clone(),
@@ -243,8 +302,8 @@ pub fn keys(
         None => (BLANK.clone(), BLANK.clone()),
     };
     [
-        meter(fonts, "CPU", &cpu, &metrics.cpu, 22).into(),
-        meter(fonts, &ram, &used, &metrics.ram, 17).into(),
+        cache.cpu.draw(fonts, ("CPU".into(), cpu), &metrics.cpu, 22),
+        cache.ram.draw(fonts, metrics.ram_text(), &metrics.ram, 17),
         cached(&mut cache.claude, claude_bars(limits, now), |bars| {
             claude(fonts, bars)
         })
@@ -253,7 +312,10 @@ pub fn keys(
         mic,
         event,
         BLANK.clone(),
-        BLANK.clone(),
+        cache
+            .sleep
+            .get_or_insert_with(|| Arc::new(sleep_key(fonts)))
+            .clone(),
     ]
 }
 
@@ -323,6 +385,65 @@ mod tests {
         assert_eq!(Bar::at(w, 2000).percent, "--");
         assert_eq!(Bar::at(None, 1000).remaining, "--");
     }
+    #[test]
+    fn graph_matches_reference_after_history_wraps() {
+        // Frozen RGB output of the original full-blend implementation.
+        let mut history = History::default();
+        for _ in 0..7 {
+            history.push(81.25);
+        }
+        for _ in 0..10 {
+            for value in [0., 12.5, 33.25, 50.75, 96.125, 100.] {
+                history.push(value);
+            }
+        }
+        let mut image = key([23; 3]);
+        graph(&mut image, &history);
+        let reference = include_bytes!("../../tests/fixtures/meter-history.rgb");
+        assert!(image.as_raw().as_slice() == reference);
+    }
+
+    #[test]
+    fn recurring_cpu_values_reuse_only_clean_backgrounds() {
+        let mut meter = Meter::<8>::default();
+        let mut history = History::default();
+        let mut first = None;
+        for value in (0..8).chain([0, 8, 0]) {
+            history.push(value as f32);
+            let label = format!("{value}%");
+            let mut expected = meter_labels(&FONTS, "CPU", &label, 22);
+            graph(&mut expected, &history);
+            let image = meter.draw(&FONTS, ("CPU".into(), label), &history, 22);
+            assert_eq!(image.as_ref(), &expected);
+            if value == 0 {
+                let pixels = meter.labels[0].1.as_ptr();
+                assert_eq!(*first.get_or_insert(pixels), pixels);
+            }
+        }
+        assert_eq!(meter.labels.len(), 8);
+        assert!(!meter.labels.iter().any(|((_, label), _)| label == "1%"));
+    }
+
+    #[test]
+    fn meter_labels_can_stay_while_history_moves() {
+        let mut cache = KeyCache::default();
+        let mut metrics = Metrics::default();
+        let mut sample = |cpu, used| {
+            metrics.cpu.push(cpu);
+            metrics.memory(used, 10_000_000_000);
+            keys(&FONTS, &metrics, Limits::default(), 0, &mut cache, None)
+        };
+        let first = sample(50., 5_000_000_000);
+        let same = sample(50., 5_000_000_000);
+        let changed = sample(90., 8_000_000_000);
+        for i in [0, 1] {
+            let top = |keys: &Keys| image::imageops::crop_imm(&*keys[i], 0, 0, 96, 60).to_image();
+            assert_eq!(top(&first), top(&same));
+            assert_ne!(top(&same), top(&changed));
+            assert_ne!(first[i], same[i]);
+        }
+    }
+
     #[test]
     fn cached_tiles_follow_visible_changes_only() {
         use crate::{audio::State, calendar::View};

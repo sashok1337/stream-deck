@@ -57,36 +57,60 @@ fn client(timeout: u64) -> reqwest::Result<Client> {
         .build()
 }
 
-async fn get(timeout: u64) -> reqwest::Result<Outcome> {
-    let mut response = client(timeout)?.get(ENDPOINT).send().await?;
+async fn get(request: reqwest::RequestBuilder, outcome: &mut Outcome) -> reqwest::Result<()> {
+    let mut response = request.send().await?;
+    // The header can arrive long before the body, which may then time out
+    // or be cancelled. Keep its deadline outside the cancellable future.
+    outcome.retry_after = wait(response.headers(), SystemTime::now());
     if response.status() != StatusCode::OK {
         eprintln!("LunarWerx returned HTTP {}.", response.status().as_u16());
+        return Ok(());
     }
     let mut bytes = Vec::new();
-    if response.status() == StatusCode::OK {
-        while let Some(chunk) = response.chunk().await? {
-            if bytes.len() + chunk.len() > MAX_BODY {
-                return Ok(decode(response.status(), response.headers(), &[]));
-            }
-            bytes.extend_from_slice(&chunk);
+    while let Some(chunk) = response.chunk().await? {
+        if chunk.len() > MAX_BODY - bytes.len() {
+            return Ok(());
         }
+        bytes.extend_from_slice(&chunk);
     }
-    Ok(decode(response.status(), response.headers(), &bytes))
+    *outcome = decode(response.status(), response.headers(), &bytes);
+    Ok(())
 }
 
 // Called by the dedicated worker. Drop an outstanding request on Ctrl-C,
 // including when a resolver thread is still waiting for the OS.
-pub(super) fn fetch(timeout: u64, stop: &AtomicBool) -> Outcome {
+pub(super) fn fetch(
+    timeout: u64,
+    stop: &AtomicBool,
+    current: impl Fn() -> bool,
+) -> Option<Outcome> {
+    let mut dispatched = false;
+    let outcome = fetch_with(stop, async |outcome| {
+        let request = client(timeout)?.get(ENDPOINT);
+        if !current() {
+            return Ok(());
+        }
+        dispatched = true;
+        get(request, outcome).await
+    });
+    (dispatched || current()).then_some(outcome)
+}
+
+fn fetch_with(
+    stop: &AtomicBool,
+    request: impl AsyncFnOnce(&mut Outcome) -> reqwest::Result<()>,
+) -> Outcome {
     let Ok(runtime) = Builder::new_current_thread().enable_all().build() else {
         return Outcome::default();
     };
-    let result = runtime.block_on(async {
-        let mut pending = std::pin::pin!(get(timeout));
+    let mut outcome = Outcome::default();
+    runtime.block_on(async {
+        let mut pending = std::pin::pin!(request(&mut outcome));
         while !stop.load(Ordering::Relaxed) {
             if let Ok(result) =
                 tokio::time::timeout(Duration::from_millis(200), pending.as_mut()).await
             {
-                return result.unwrap_or_else(|e| {
+                if let Err(e) = result {
                     let reason = if e.is_timeout() {
                         "timeout"
                     } else if e.is_connect() {
@@ -95,19 +119,44 @@ pub(super) fn fetch(timeout: u64, stop: &AtomicBool) -> Outcome {
                         "request failed"
                     };
                     eprintln!("LunarWerx {reason}.");
-                    Outcome::default()
-                });
+                }
+                break;
             }
         }
-        Outcome::default()
     });
     runtime.shutdown_background();
-    result
+    outcome
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn cancelled_session_does_not_dispatch() {
+        for stopped in [false, true] {
+            assert!(fetch(1, &AtomicBool::new(stopped), || false).is_none());
+        }
+    }
+
+    #[test]
+    fn interrupted_body_preserves_retry_after() {
+        for cancel in [false, true] {
+            let stop = AtomicBool::new(false);
+            let response = fetch_with(&stop, async |outcome| {
+                outcome.retry_after = 900;
+                if cancel {
+                    stop.store(true, Ordering::Relaxed);
+                    return std::future::pending().await;
+                }
+                // Synthesize a reqwest error without opening a connection.
+                client(1)?.get("invalid URL").build()?;
+                unreachable!()
+            });
+            assert_eq!(response.retry_after, 900);
+            assert!(response.data.is_none());
+        }
+    }
+
     #[test]
     fn honors_both_retry_after_formats() {
         let mut h = HeaderMap::new();

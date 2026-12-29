@@ -1,5 +1,5 @@
 use super::{Access, Agenda, Calendar, Config, Monitor, native};
-use chrono::Local;
+use chrono::Utc;
 use std::{
     sync::{
         Arc,
@@ -38,6 +38,10 @@ pub(super) fn query(
     now: i64,
     current: &dyn Fn() -> bool,
 ) -> Result<(Vec<Calendar>, Agenda), Access> {
+    // A queued request can expire while the native store is being created.
+    if !current() {
+        return Err(Access::Unavailable);
+    }
     let until = now + cfg.fetch_seconds();
     // EventKit's range predicate includes occurrences overlapping the interval.
     store.fetch(now, until, cfg, current)
@@ -45,7 +49,6 @@ pub(super) fn query(
 
 #[derive(Default)]
 struct Refresh {
-    last_idle: Option<i64>,
     next: i64,
     changed: Option<(Instant, Instant)>,
     retry_delay: i64,
@@ -58,23 +61,31 @@ impl Refresh {
             let due = (tick + Duration::from_millis(650)).min(first + Duration::from_secs(2));
             self.changed = Some((first, due));
         }
-        let gap = self
-            .last_idle
-            .replace(now)
-            .is_none_or(|last| !(0..=2).contains(&(now - last)));
+        // A long wait between checks is normal. Snapshot::observe handles
+        // wake and clock jumps on the one-second dashboard cadence.
         let edited = self.retry_delay == 0 && self.changed.is_some_and(|(_, at)| tick >= at);
-        if gap || wake || now >= self.next || edited {
+        if wake || now >= self.next || edited {
             self.changed = None;
             return true;
         }
         false
     }
 
+    fn delay(&self, wall_ms: i64, tick: Instant) -> Duration {
+        let remaining = self.next.saturating_mul(1000).saturating_sub(wall_ms);
+        let poll = Duration::from_millis(remaining.max(0) as u64);
+        match self.changed {
+            Some((_, due)) if self.retry_delay == 0 => {
+                poll.min(due.saturating_duration_since(tick))
+            }
+            _ => poll,
+        }
+    }
+
     // A discarded result leaves no usable snapshot. Retry soon, without
     // treating time spent inside EventKit as a wake or starting a tight loop.
-    fn completed(&mut self, started: i64, now: i64, interval: i64) -> bool {
-        let late = !(0..=FETCH_GRACE).contains(&(now - started));
-        self.last_idle = Some(now);
+    fn completed(&mut self, started: i64, now: i64, elapsed: Duration, interval: i64) -> bool {
+        let late = !within_grace(started, now, elapsed);
         if late {
             if self.retry_delay == 0 {
                 eprintln!("Calendar query timed out. Retrying with backoff.");
@@ -91,8 +102,15 @@ impl Refresh {
 
 pub(super) const FETCH_GRACE: i64 = 10;
 
+// Wall seconds include sleep but are rounded down. Also enforce the precise
+// monotonic budget, including time queued before EventKit started the work.
+fn within_grace(started: i64, now: i64, elapsed: Duration) -> bool {
+    (0..=FETCH_GRACE).contains(&(now - started))
+        && elapsed <= Duration::from_secs(FETCH_GRACE as u64)
+}
+
 impl Monitor {
-    pub fn run(&self, activity: &crate::live::Activity) {
+    pub fn run(&self, activity: &Arc<crate::live::Activity>) {
         let Some(cfg) = self.cfg.as_ref().filter(|cfg| cfg.enabled) else {
             return;
         };
@@ -103,8 +121,9 @@ impl Monitor {
             let history = super::History::load();
             *self.history.lock().unwrap() = history;
         }
-        self.supervise(activity, cfg, |changed, woke| {
-            let store = native::Store::with_flags(changed, woke);
+        let signal = activity.clone();
+        self.supervise(activity, cfg, move |changed, woke| {
+            let store = native::Store::with_flags(changed, woke, Some(signal));
             store.request();
             store
         });
@@ -112,22 +131,33 @@ impl Monitor {
 
     fn supervise<S: Source>(
         &self,
-        activity: &crate::live::Activity,
+        activity: &Arc<crate::live::Activity>,
         cfg: &Config,
         make_store: impl FnOnce(Arc<AtomicBool>, Arc<AtomicBool>) -> S + Send + 'static,
     ) {
         // EventKit offers no cancellation for a synchronous fetch. One thread
         // owns the store for its lifetime. Dropping the channels stops it as
         // soon as the current call returns, without holding up dashboard exit.
+        let _ = self.activity.set(activity.clone());
+        let supervisor = activity.clone();
         let agenda = self.agenda.clone();
         let stop = activity.stop.clone();
-        let (requests, jobs) = mpsc::sync_channel(1);
+        let (requests, jobs) = mpsc::sync_channel::<(u64, i64, Instant)>(1);
         let (results, replies) = mpsc::sync_channel(1);
         let signals = (self.changed.clone(), self.woke.clone());
         let config = cfg.clone();
         thread::spawn(move || {
+            // Notify on a worker panic as well, after closing the reply channel.
+            struct OnExit(Arc<crate::live::Activity>);
+            impl Drop for OnExit {
+                fn drop(&mut self) {
+                    self.0.notify();
+                }
+            }
+            let _exit = OnExit(supervisor.clone());
+            let reply_sender = results;
             let store = make_store(signals.0.clone(), signals.1.clone());
-            for (epoch, now) in jobs {
+            for (epoch, now, sent) in jobs {
                 // A native call cannot be interrupted. Stop before starting
                 // another batch on a disconnected or out-of-date snapshot.
                 let current = || {
@@ -135,20 +165,22 @@ impl Monitor {
                         && !signals.0.load(Ordering::Acquire)
                         && !signals.1.load(Ordering::Acquire)
                         && agenda.lock().unwrap().epoch == epoch
-                        && (0..=FETCH_GRACE).contains(&(chrono::Utc::now().timestamp() - now))
+                        && within_grace(now, chrono::Utc::now().timestamp(), sent.elapsed())
                 };
                 let result = query(&store, &config, now, &current).map(|(_, a)| Arc::new(a));
-                if results.send(result).is_err() {
+                if reply_sender.send(result).is_err() {
                     break;
                 }
+                supervisor.notify();
             }
         });
         let mut refresh = Refresh::default();
         let mut status = None;
         let mut requested_resume = None;
         let mut seen_epoch = None;
-        let mut in_flight = None;
+        let mut in_flight: Option<(u64, i64, Instant)> = None;
         loop {
+            let revision = activity.revision();
             let pending = self.history.lock().unwrap().pending();
             if let Some(history) = pending
                 && history.save().is_err()
@@ -158,16 +190,17 @@ impl Monitor {
             let Some(session) = activity.wait() else {
                 break;
             };
-            let now = Local::now().timestamp();
+            let now = Utc::now().timestamp();
             let (epoch, resumed_at) = {
                 let snapshot = self.snapshot(now);
                 (snapshot.epoch, snapshot.resumed_at)
             };
             match replies.try_recv() {
                 Ok(agenda) => {
-                    let (generation, started) = in_flight.take().expect("one outstanding fetch");
+                    let (generation, started, sent) =
+                        in_flight.take().expect("one outstanding fetch");
                     if requested_resume == Some(resumed_at)
-                        && refresh.completed(started, now, cfg.interval)
+                        && refresh.completed(started, now, sent.elapsed(), cfg.interval)
                         && generation == epoch
                     {
                         let access = agenda.as_ref().err().copied().unwrap_or(Access::Full);
@@ -206,14 +239,22 @@ impl Monitor {
                     continue;
                 }
                 snapshot.expires = snapshot.expires.min(now + FETCH_GRACE);
-                if requests.try_send((epoch, now)).is_err() {
+                let job = (epoch, now, Instant::now());
+                if requests.try_send(job).is_err() {
                     snapshot.invalidate();
                     return;
                 }
                 requested_resume = Some(resumed_at);
-                in_flight = Some((epoch, now));
+                in_flight = Some(job);
             }
-            thread::park_timeout(Duration::from_millis(200));
+            let delay = if in_flight.is_some() {
+                // Publication validity is checked by the reader and on reply.
+                // A stuck EventKit call needs no recurring short timer.
+                Duration::from_secs(86400)
+            } else {
+                refresh.delay(Utc::now().timestamp_millis(), Instant::now())
+            };
+            activity.wait_for_change(session, revision, delay);
         }
     }
 }
@@ -222,7 +263,7 @@ impl Monitor {
 mod tests {
     use super::*;
     use crate::calendar::{Event, View, schedule::Projection};
-    use chrono::TimeZone;
+    use chrono::{Local, TimeZone};
 
     #[test]
     fn wake_cancels_the_painted_target_and_discards_late_replies() {
@@ -323,10 +364,10 @@ mod tests {
         }
         let cfg = Config::parse(|_| None).unwrap();
         let monitor = Monitor::with_config(Some(cfg.clone()));
-        let activity = crate::live::Activity::default();
+        let activity = Arc::new(crate::live::Activity::default());
         activity.connect();
         thread::scope(|s| {
-            let worker = s.spawn(|| {
+            s.spawn(|| {
                 monitor.supervise(&activity, &cfg, |changed, _| Edited {
                     changed,
                     first: std::cell::Cell::new(true),
@@ -343,7 +384,7 @@ mod tests {
                 thread::sleep(Duration::from_millis(10));
             };
             activity.shutdown();
-            worker.thread().unpark();
+
             assert!(matches!(result.view, View::Empty));
             assert!(result.target.meeting.is_none());
         });
@@ -367,23 +408,23 @@ mod tests {
         }
         let cfg = Config::parse(|_| None).unwrap();
         let monitor = Monitor::with_config(Some(cfg.clone()));
-        let activity = crate::live::Activity::default();
+        let activity = Arc::new(crate::live::Activity::default());
         activity.connect();
         let (entered, started) = mpsc::sync_channel(2);
         let (release, blocked) = mpsc::channel();
         let (exited, done) = mpsc::channel();
         thread::scope(|scope| {
-            let supervisor = scope.spawn(|| {
+            scope.spawn(|| {
                 monitor.supervise(&activity, &cfg, move |_, _| Blocked(entered, blocked));
                 exited.send(()).unwrap();
             });
             let limit = Duration::from_secs(2);
             let running = started.recv_timeout(limit);
             monitor.woke.store(true, Ordering::Release);
-            supervisor.thread().unpark();
+            activity.notify();
             let duplicate = started.recv_timeout(Duration::from_millis(250));
             activity.shutdown();
-            supervisor.thread().unpark();
+
             let stopped = done.recv_timeout(limit);
             let _ = release.send(());
             assert!(running.is_ok() && duplicate.is_err() && stopped.is_ok());
@@ -409,13 +450,11 @@ mod tests {
         }
         let cfg = Config::parse(|_| None).unwrap();
         let monitor = Monitor::with_config(Some(cfg.clone()));
-        let activity = crate::live::Activity::default();
+        let activity = Arc::new(crate::live::Activity::default());
         let (entered, started) = mpsc::sync_channel(2);
         let (release, blocked) = mpsc::channel();
         thread::scope(|s| {
-            let supervisor = s.spawn(|| {
-                monitor.supervise(&activity, &cfg, move |_, _| Delayed(entered, blocked))
-            });
+            s.spawn(|| monitor.supervise(&activity, &cfg, move |_, _| Delayed(entered, blocked)));
             let limit = Duration::from_secs(2);
             let offline = started.recv_timeout(Duration::from_millis(50));
             activity.connect();
@@ -428,7 +467,7 @@ mod tests {
             let second = started.recv_timeout(limit);
             let view = monitor.display(Local::now(), false).view;
             activity.shutdown();
-            supervisor.thread().unpark();
+
             let _ = release.send(());
             assert!(offline.is_err() && paused.is_err());
             assert!(first.is_ok() && second.is_ok());
@@ -442,7 +481,10 @@ mod tests {
         for (duration, delay) in [(3, 60), (10, 60), (11, 5), (70, 5)] {
             let mut r = Refresh::default();
             assert!(r.due(0, start, false, false));
-            assert_eq!(r.completed(0, duration, 60), duration <= FETCH_GRACE);
+            assert_eq!(
+                r.completed(0, duration, Duration::from_secs(duration as u64), 60),
+                duration <= FETCH_GRACE
+            );
             for ms in (200..=delay * 1000).step_by(200) {
                 let elapsed = Duration::from_millis(duration as u64 * 1000 + ms);
                 assert_eq!(
@@ -454,12 +496,21 @@ mod tests {
     }
 
     #[test]
+    fn subsecond_overrun_cannot_publish_or_skip_backoff() {
+        let mut r = Refresh::default();
+        assert!(!r.completed(0, 10, Duration::from_millis(10_001), 60));
+        assert_eq!(r.next, 15);
+        assert!(!within_grace(0, 11, Duration::from_secs(1)));
+        assert!(!within_grace(10, 9, Duration::from_secs(1)));
+    }
+
+    #[test]
     fn repeated_overruns_back_off_even_with_edits_and_recover() {
         let mut r = Refresh::default();
         let start = Instant::now();
         let mut t = 0;
         for delay in [5, 10, 20, 40, 80, 160, 300, 300] {
-            assert!(!r.completed(t, t + 11, 86400));
+            assert!(!r.completed(t, t + 11, Duration::from_secs(11), 86400));
             t += 11;
             for now in t..=t + delay {
                 let tick = start + Duration::from_secs(now as u64);
@@ -467,16 +518,38 @@ mod tests {
             }
             t += delay;
         }
-        assert!(r.completed(t, t + 1, 86400));
+        assert!(r.completed(t, t + 1, Duration::from_secs(1), 86400));
         assert_eq!(r.next, t + 1 + 86400);
         assert_eq!(r.retry_delay, 0);
+    }
+
+    #[test]
+    fn exact_debounce_deadline_and_backoff_do_not_require_polling() {
+        let tick = Instant::now();
+        let mut r = Refresh::default();
+        assert!(r.completed(0, 0, Duration::ZERO, 60));
+        assert_eq!(r.delay(1, tick), Duration::from_millis(59999));
+        assert!(!r.due(0, tick, true, false));
+        assert_eq!(r.delay(1, tick), Duration::from_millis(650));
+        for ms in [500, 1000, 1500, 1999] {
+            let at = tick + Duration::from_millis(ms);
+            assert!(!r.due(1, at, true, false));
+        }
+        assert_eq!(
+            r.delay(2000, tick + Duration::from_millis(1999)),
+            Duration::from_millis(1)
+        );
+        assert!(r.due(2, tick + Duration::from_secs(2), true, false));
+        assert!(!r.completed(2, 13, Duration::from_secs(11), 60));
+        assert!(!r.due(13, tick, true, false));
+        assert_eq!(r.delay(13000, tick), Duration::from_secs(5));
     }
 
     #[test]
     fn continuous_edits_cannot_starve_refresh() {
         let start = Instant::now();
         let mut r = Refresh::default();
-        assert!(r.completed(0, 0, 60));
+        assert!(r.completed(0, 0, Duration::ZERO, 60));
         for n in 1..=13 {
             let tick = start + Duration::from_millis(n * 200);
             assert_eq!(r.due(n as i64 / 5, tick, n % 3 == 0, false), n == 13);
@@ -491,7 +564,7 @@ mod tests {
             let now = ms / 1000;
             let due = r.due(now, tick + Duration::from_millis(ms as u64), changed, wake);
             if due {
-                r.completed(now, now, 60);
+                r.completed(now, now, Duration::ZERO, 60);
             }
             due
         };
@@ -505,7 +578,10 @@ mod tests {
         }
         assert!(due(61000, false, false));
         assert!(due(61500, false, true));
-        assert!(due(85000, false, false));
-        assert!(due(81000, false, false));
+        // Long idle waits no longer imply sleep. The snapshot reports a
+        // wake or clock jump separately through its resume generation.
+        assert!(!due(85000, false, false));
+        assert!(due(85000, false, true));
+        assert!(due(81000, false, true));
     }
 }

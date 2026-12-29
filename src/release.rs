@@ -17,7 +17,7 @@ impl FileId {
         // Ask the kernel about the mapped executable. The path returned by
         // current_exe() may already refer to a different build after rename.
         let mut info = std::mem::MaybeUninit::<libc::proc_regionwithpathinfo>::zeroed();
-        let size = size_of_val(&info) as i32;
+        let size = i32::try_from(size_of_val(&info)).ok()?;
         // SAFETY: this function is in the main executable's text segment.
         // PROC_PIDREGIONPATHINFO writes the matching libc structure. Inspect
         // it only after the kernel reports a complete write.

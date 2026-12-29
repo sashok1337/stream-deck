@@ -149,7 +149,10 @@ impl<'a> Projection<'a> {
             || event.end <= self.now
             || event.start >= self.until
             || event.end <= event.start
-            || DateTime::from_timestamp(event.start, 0).is_none()
+            // Reserve a day for any local offset when drawing the UTC start.
+            || !(DateTime::<chrono::Utc>::MIN_UTC.timestamp() + 86_400
+                ..=DateTime::<chrono::Utc>::MAX_UTC.timestamp() - 86_400)
+                .contains(&event.start)
             || DateTime::from_timestamp(event.end, 0).is_none()
         {
             return;

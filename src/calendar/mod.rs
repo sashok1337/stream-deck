@@ -14,7 +14,7 @@ use reminders::History;
 pub use reminders::Led;
 use schedule::{Agenda, Meeting};
 use std::sync::{
-    Arc, Mutex,
+    Arc, Mutex, OnceLock,
     atomic::{AtomicBool, Ordering},
 };
 
@@ -81,6 +81,7 @@ pub struct Monitor {
     agenda: Arc<Mutex<Snapshot>>,
     changed: Arc<AtomicBool>,
     woke: Arc<AtomicBool>,
+    activity: OnceLock<Arc<crate::live::Activity>>,
 }
 
 // The display, key handler and refresh supervisor can resume in any order.
@@ -170,6 +171,7 @@ impl Monitor {
             changed: Arc::default(),
             history: Mutex::default(),
             woke: Arc::default(),
+            activity: OnceLock::new(),
         }
     }
 
@@ -184,7 +186,14 @@ impl Monitor {
         if self.changed.swap(false, Ordering::AcqRel) {
             snapshot.edited();
         }
+        let previous = snapshot.resumed_at;
         snapshot.observe(stamp, self.woke.swap(false, Ordering::AcqRel));
+        // The dashboard can be first to notice a discontinuity.
+        if previous != snapshot.resumed_at
+            && let Some(activity) = self.activity.get()
+        {
+            activity.notify();
+        }
         snapshot
     }
 
@@ -246,6 +255,9 @@ impl Monitor {
                         *seconds = next.start - stamp;
                     }
                     display.flash = Some(view);
+                    if let Some(activity) = self.activity.get() {
+                        activity.notify();
+                    }
                 }
             }
         } else {

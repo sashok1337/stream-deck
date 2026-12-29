@@ -1,14 +1,15 @@
 //! EventKit objects and synchronous fetches stay on the calendar worker.
-//! Callbacks may run on any queue and only set atomic flags.
+//! Callbacks may run on any queue and set flags and signal waiting workers.
 use super::{
     Access, Agenda, Calendar, Config, Event, links,
     schedule::{Projection, normalized_title},
 };
+use crate::notifications::Observer;
 use block2::RcBlock;
 use objc2::{
     available, msg_send,
     rc::{Retained, autoreleasepool},
-    runtime::{Bool, NSObjectProtocol, ProtocolObject},
+    runtime::Bool,
 };
 use objc2_app_kit::{NSWorkspace, NSWorkspaceDidWakeNotification};
 use objc2_event_kit::{
@@ -17,15 +18,12 @@ use objc2_event_kit::{
     EKSourceType,
 };
 use objc2_foundation::{
-    NSArray, NSDate, NSError, NSNotification, NSNotificationCenter, NSString,
-    NSSystemTimeZoneDidChangeNotification,
+    NSArray, NSDate, NSError, NSNotificationCenter, NSString,
+    NSSystemTimeZoneDidChangeNotification, NSUTF8StringEncoding,
 };
-use std::{
-    ptr::NonNull,
-    sync::{
-        Arc,
-        atomic::{AtomicBool, Ordering},
-    },
+use std::sync::{
+    Arc,
+    atomic::{AtomicBool, Ordering},
 };
 
 fn authorization(status: EKAuthorizationStatus) -> Access {
@@ -49,48 +47,23 @@ pub fn access() -> Access {
     })
 }
 
-struct Observer {
-    center: Retained<NSNotificationCenter>,
-    token: Retained<ProtocolObject<dyn NSObjectProtocol>>,
-}
-
-impl Observer {
-    fn new(
-        center: Retained<NSNotificationCenter>,
-        name: &NSString,
-        flag: &Arc<AtomicBool>,
-    ) -> Self {
-        let signal = Arc::clone(flag);
-        let callback = RcBlock::new(move |_: NonNull<NSNotification>| {
-            signal.store(true, Ordering::Release);
-        });
-        // SAFETY: no queue or object filter. The copied block owns its Send + Sync flag.
-        let token = unsafe {
-            center.addObserverForName_object_queue_usingBlock(Some(name), None, None, &callback)
-        };
-        Self { center, token }
-    }
-}
-
-impl Drop for Observer {
-    fn drop(&mut self) {
-        // SAFETY: the retained token is removed from its registering center.
-        unsafe { self.center.removeObserver((*self.token).as_ref()) }
-    }
-}
-
 pub struct Store {
     _observers: [Observer; 3],
     changed: Arc<AtomicBool>,
+    activity: Option<Arc<crate::live::Activity>>,
     events: Retained<EKEventStore>,
 }
 
 impl Store {
     pub fn new() -> Self {
-        Self::with_flags(Arc::default(), Arc::default())
+        Self::with_flags(Arc::default(), Arc::default(), None)
     }
 
-    pub fn with_flags(changed: Arc<AtomicBool>, woke: Arc<AtomicBool>) -> Self {
+    pub fn with_flags(
+        changed: Arc<AtomicBool>,
+        woke: Arc<AtomicBool>,
+        activity: Option<Arc<crate::live::Activity>>,
+    ) -> Self {
         // SAFETY: these are the AppKit singleton and its notification center.
         // EventKit and Foundation use the default center instead.
         autoreleasepool(|_| unsafe {
@@ -101,17 +74,25 @@ impl Store {
                     NSNotificationCenter::defaultCenter(),
                     EKEventStoreChangedNotification,
                     &changed,
+                    activity.as_ref(),
                 ),
                 Observer::new(
                     NSNotificationCenter::defaultCenter(),
                     NSSystemTimeZoneDidChangeNotification,
                     &changed,
+                    activity.as_ref(),
                 ),
-                Observer::new(center, NSWorkspaceDidWakeNotification, &woke),
+                Observer::new(
+                    center,
+                    NSWorkspaceDidWakeNotification,
+                    &woke,
+                    activity.as_ref(),
+                ),
             ];
             Self {
                 _observers: observers,
                 changed,
+                activity,
                 events,
             }
         })
@@ -122,9 +103,13 @@ impl Store {
             return;
         }
         let changed = self.changed.clone();
+        let activity = self.activity.clone();
         let reply = RcBlock::new(move |_: Bool, _: *mut NSError| {
             // The worker rechecks authorization. Don't retain or log NSError.
             changed.store(true, Ordering::Release);
+            if let Some(activity) = &activity {
+                activity.notify();
+            }
         });
         // SAFETY: EventKit copies the completion block for asynchronous use.
         // The pre-Sonoma selector is only sent on systems that require it.
@@ -133,7 +118,7 @@ impl Store {
                 self.events
                     .requestFullAccessToEventsWithCompletion(RcBlock::as_ptr(&reply));
             } else {
-                #[allow(deprecated)]
+                #[expect(deprecated, reason = "macOS before 14 lacks the FullAccess selector")]
                 self.events.requestAccessToEntityType_completion(
                     EKEntityType::Event,
                     RcBlock::as_ptr(&reply),
@@ -164,7 +149,9 @@ impl Store {
                 .calendarsForEntityType(EKEntityType::Event)
                 .iter()
             {
-                let info = calendar(&object);
+                let Some(info) = calendar(&object) else {
+                    continue;
+                };
                 if info.selected(cfg) {
                     selected.push(object);
                 }
@@ -194,11 +181,13 @@ impl Store {
                     let rows: Option<Retained<NSArray<EKEvent>>> =
                         msg_send![&*self.events, eventsMatchingPredicate: &*predicate];
                     require_access()?;
-                    if live.is_some_and(|current| !current()) {
-                        return Err(Access::Unavailable);
-                    }
                     let rows = rows.ok_or(Access::Unavailable)?;
                     for row in rows.iter() {
+                        // A single batch can contain thousands of long invitations.
+                        // Stop projecting it as soon as the snapshot is obsolete.
+                        if live.is_some_and(|current| !current()) {
+                            return Err(Access::Unavailable);
+                        }
                         project(&row, &mut projection, &window, from);
                     }
                     Ok(())
@@ -270,10 +259,17 @@ impl Calendar {
     }
 }
 
-fn calendar(row: &EKCalendar) -> Calendar {
+// NSString may contain unpaired UTF-16 surrogates. Ask Foundation for a
+// fallible conversion instead of assuming UTF8String returned a valid pointer.
+fn utf8(s: &NSString) -> Option<String> {
+    let data = s.dataUsingEncoding(NSUTF8StringEncoding)?;
+    String::from_utf8(data.to_vec()).ok()
+}
+
+fn calendar(row: &EKCalendar) -> Option<Calendar> {
     // SAFETY: only read properties of a calendar from calendarsForEntityType.
     unsafe {
-        let name = row.title().to_string();
+        let name = utf8(&row.title())?;
         let source = row.source().map(|s| s.sourceType());
         let account = match source {
             Some(EKSourceType::Local) => "Local",
@@ -284,13 +280,13 @@ fn calendar(row: &EKCalendar) -> Calendar {
             Some(EKSourceType::Birthdays) => "Birthdays",
             _ => "Unknown",
         };
-        Calendar {
-            id: row.calendarIdentifier().to_string(),
+        Some(Calendar {
+            id: utf8(&row.calendarIdentifier())?,
             excluded: row.r#type() == EKCalendarType::Birthday
                 || source == Some(EKSourceType::Birthdays),
             name,
             account: account.into(),
-        }
+        })
     }
 }
 
@@ -330,16 +326,19 @@ fn project(
 const FIELD_UNITS: usize = 65_536;
 
 fn extract_link(field: &NSString) -> Option<links::JoinLink> {
-    autoreleasepool(|pool| {
+    autoreleasepool(|_| {
         let truncated = field.len_utf16() > FIELD_UNITS;
         let prefix = truncated.then(|| {
             // Avoid cutting through a surrogate pair at the prefix boundary.
             let high = (0xd800..=0xdbff).contains(&field.characterAtIndex(FIELD_UNITS - 1));
             field.substringToIndex(FIELD_UNITS - usize::from(high))
         });
-        // SAFETY: use the borrowed string within its innermost pool and
-        // while the original field or retained prefix is still alive.
-        let text = unsafe { prefix.as_deref().unwrap_or(field).to_str(pool) };
+        let data = prefix
+            .as_deref()
+            .unwrap_or(field)
+            .dataUsingEncoding(NSUTF8StringEncoding)?;
+        // SAFETY: the freshly encoded immutable data outlives this parse.
+        let text = std::str::from_utf8(unsafe { data.as_bytes_unchecked() }).ok()?;
         if truncated {
             // Never hand off a partial link or silently truncate a passcode.
             links::extract(&text[..text.rfind(links::delimiter)?])
@@ -357,23 +356,33 @@ fn display_title(title: Option<&NSString>) -> String {
     normalized_title(char::decode_utf16(units).map(|c| c.unwrap_or(char::REPLACEMENT_CHARACTER)))
 }
 
+fn interval(start: f64, end: f64) -> Option<(i64, i64)> {
+    // Validate before rounding. NaN casts to the Unix epoch, and a negative
+    // subsecond interval could otherwise appear to last a full second.
+    if !start.is_finite() || !end.is_finite() || start >= end {
+        return None;
+    }
+    Some((start.floor() as i64, end.ceil() as i64))
+}
+
 fn event(row: &EKEvent) -> Option<Event> {
     // SAFETY: row belongs to this fetch. Dates may be absent on
     // incomplete records. Copy values only, never EventKit object references.
     unsafe {
-        let calendar_id = row.calendar()?.calendarIdentifier().to_string();
+        let calendar_id = utf8(&row.calendar()?.calendarIdentifier())?;
         let start: Option<Retained<NSDate>> = msg_send![row, startDate];
         let end: Option<Retained<NSDate>> = msg_send![row, endDate];
+        let (start, end) = interval(start?.timeIntervalSince1970(), end?.timeIntervalSince1970())?;
         let declined = row.attendees().is_some_and(|attendees| {
             attendees.iter().any(|a| {
                 a.isCurrentUser() && a.participantStatus() == EKParticipantStatus::Declined
             })
         });
         Some(Event {
-            id: row.calendarItemIdentifier().to_string(),
+            id: utf8(&row.calendarItemIdentifier())?,
             calendar_id,
-            start: start?.timeIntervalSince1970().floor() as i64,
-            end: end?.timeIntervalSince1970().ceil() as i64,
+            start,
+            end,
             all_day: row.isAllDay(),
             declined,
             cancelled: row.status() == EKEventStatus::Canceled,
@@ -385,6 +394,24 @@ fn event(row: &EKEvent) -> Option<Event> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn invalid_native_intervals_are_rejected_before_rounding() {
+        assert_eq!(interval(1.2, 1.8), Some((1, 2)));
+        assert_eq!(interval(1.8, 1.2), None);
+        assert_eq!(interval(1.2, 1.2), None);
+        assert_eq!(interval(f64::NAN, 1.2), None);
+        assert_eq!(interval(1.2, f64::INFINITY), None);
+    }
+
+    #[test]
+    fn malformed_utf16_is_not_interpreted_as_utf8() {
+        let text = NSString::from_str("https://meet.google.com/abc-defg-hij 🍏");
+        let malformed = text.substringToIndex(text.len_utf16() - 1);
+        assert!(utf8(&malformed).is_none());
+        assert!(extract_link(&malformed).is_none());
+        assert!(extract_link(&text).is_some());
+    }
 
     #[test]
     fn native_titles_preserve_surrogate_pairs_at_the_cutoff() {
@@ -437,7 +464,7 @@ mod tests {
             let center = NSNotificationCenter::new();
             let name = NSString::from_str("NeoTestNotification");
             let changed = Arc::new(AtomicBool::new(false));
-            let observer = Observer::new(center.clone(), &name, &changed);
+            let observer = Observer::new(center.clone(), &name, &changed, None);
             // SAFETY: synthetic posts on a private center with no object.
             let post = || unsafe { center.postNotificationName_object(&name, None) };
             post();

@@ -3,6 +3,7 @@ use anyhow::{Context, Result, ensure};
 use std::{
     env,
     fs::{DirBuilder, File},
+    io,
     os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt},
     path::{Path, PathBuf},
 };
@@ -18,31 +19,55 @@ pub fn directory() -> Result<PathBuf> {
     Ok(path)
 }
 
-fn private(path: &Path, is_dir: bool) -> Result<File> {
+fn private(path: &Path, is_dir: bool) -> io::Result<File> {
     let flags = libc::O_NOFOLLOW | libc::O_NONBLOCK | if is_dir { libc::O_DIRECTORY } else { 0 };
     let file = File::options().read(true).custom_flags(flags).open(path)?;
     let meta = file.metadata()?;
     // SAFETY: geteuid has no preconditions or failure modes.
     let uid = unsafe { libc::geteuid() };
     let mode = if is_dir { 0o700 } else { 0o600 };
-    ensure!(
-        meta.uid() == uid && meta.mode() & 0o777 == mode && (is_dir || meta.is_file()),
-        "expected private cache"
-    );
+    if meta.uid() != uid || meta.mode() & 0o777 != mode || (!is_dir && !meta.is_file()) {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "expected private cache",
+        ));
+    }
     Ok(file)
 }
 
-pub fn open_dir(path: &Path) -> Result<File> {
+pub fn open_dir(path: &Path) -> io::Result<File> {
     private(path, true)
 }
 
-pub fn create_dir(path: &Path) -> Result<File> {
+pub fn create_dir(path: &Path) -> io::Result<File> {
     DirBuilder::new().recursive(true).mode(0o700).create(path)?;
     open_dir(path)
 }
 
-pub fn open_file(path: &Path) -> Result<File> {
+pub fn open_file(path: &Path) -> io::Result<File> {
     private(path, false)
+}
+
+// A lock covers the original inode, even if the cache path is replaced
+// while waiting for the lock or fetching a response.
+pub fn verify_lock(held: &File, current: File) -> Result<()> {
+    let held = held.metadata()?;
+    let current = current.metadata()?;
+    ensure!(
+        (held.dev(), held.ino()) == (current.dev(), current.ino()),
+        "cache lock changed"
+    );
+    Ok(())
+}
+
+/// Only a missing file is a first run. A permissions or validation failure
+/// must not let a writer discard an existing cache as if it were absent.
+pub fn open_optional(path: &Path) -> io::Result<Option<File>> {
+    match open_file(path) {
+        Ok(file) => Ok(Some(file)),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(e),
+    }
 }
 
 #[cfg(test)]

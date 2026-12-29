@@ -233,6 +233,68 @@ fn reminder_is_once_per_threshold_across_refresh_restart_and_wake() {
 }
 
 #[test]
+fn malformed_reminder_files_cannot_suppress_alerts() {
+    use std::{fs, os::unix::fs::PermissionsExt};
+    let root = tempfile::tempdir().unwrap();
+    let dir = root.path().join("neo");
+    let path = dir.join("calendar-reminder");
+    let mut history = History::in_dir(dir.clone()).unwrap();
+    let cfg = config(&[]);
+    let start = Some(NOW + 300);
+    history.tick(start, NOW, &cfg);
+    history.save().unwrap();
+    fs::write(&path, i64::MAX.to_be_bytes()).unwrap();
+    let mut future = History::in_dir(dir.clone()).unwrap();
+    assert!(future.tick(start, NOW, &cfg).is_some());
+    fs::write(&path, [0; 9]).unwrap();
+    assert!(History::in_dir(dir.clone()).is_err());
+    fs::write(&path, NOW.to_be_bytes()).unwrap();
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o644)).unwrap();
+    assert!(History::in_dir(dir).is_err());
+}
+
+#[test]
+fn reminder_save_rechecks_the_private_directory() {
+    let root = tempfile::tempdir().unwrap();
+    let dir = root.path().join("neo");
+    let mut history = History::in_dir(dir.clone()).unwrap();
+    history.tick(Some(NOW + 300), NOW, &config(&[]));
+    std::fs::remove_dir(&dir).unwrap();
+    std::os::unix::fs::symlink(root.path(), &dir).unwrap();
+    assert!(history.save().is_err());
+    assert!(!root.path().join("calendar-reminder").exists());
+}
+
+#[test]
+fn stale_requests_do_not_enter_eventkit() {
+    struct Cancelled;
+    impl worker::Source for Cancelled {
+        fn fetch(
+            &self,
+            _: i64,
+            _: i64,
+            _: &Config,
+            _: &dyn Fn() -> bool,
+        ) -> Result<(Vec<Calendar>, Agenda), Access> {
+            panic!("started a cancelled query")
+        }
+    }
+    assert!(matches!(
+        worker::query(&Cancelled, &config(&[]), NOW, &|| false),
+        Err(Access::Unavailable)
+    ));
+}
+
+#[test]
+fn extreme_start_cannot_overflow_western_local_time() {
+    let cfg = config(&[]);
+    let mut row = event("invalid", "work", 60);
+    row.start = DateTime::<chrono::Utc>::MIN_UTC.timestamp();
+    let agenda = collect(vec![(row, MEET)], &cfg);
+    assert!(agenda.selection(NOW, &cfg).0.is_none());
+}
+
+#[test]
 fn led_boundaries_and_independent_switches() {
     let cfg = config(&[]);
     use Led::*;

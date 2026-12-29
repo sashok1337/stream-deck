@@ -55,6 +55,10 @@ if !checkout && environment["NEO_CLAUDE_CWD"] == root {
 }
 child.environment = environment
 do {
+    // waitUntilExit polls the run loop. Register before launch so even a
+    // child that exits immediately signals the waiting thread exactly once.
+    let exited = DispatchSemaphore(value: 0)
+    child.terminationHandler = { _ in exited.signal() }
     try child.run()
     // launchd may address only the host. Give the dashboard a chance to
     // clear the device before this process exits. Install after spawning so
@@ -66,7 +70,7 @@ do {
     }
     termination.resume()
     withExtendedLifetime(termination) {
-        child.waitUntilExit()
+        exited.wait()
     }
     exit(child.terminationStatus)
 } catch {

@@ -1,6 +1,7 @@
 use crate::{
     calendar::{Led, Monitor, Target},
     input::{Buttons, Launcher, MeetingButton},
+    notifications::Screens,
     render::{Keys, ORANGE},
     teams::{Controller, MicTransition, Sample},
     teams_native,
@@ -22,7 +23,15 @@ fn encode(pixels: &RgbImage, lcd: bool) -> image::ImageResult<Vec<u8>> {
     } else {
         Kind::Neo.key_image_format()
     };
-    convert_image_with_format(format, pixels.clone().into())
+    if (pixels.width() as usize, pixels.height() as usize) != format.size {
+        return convert_image_with_format(format, pixels.clone().into());
+    }
+    // Neo keys mirror both axes and the InfoBar rotates 180 degrees.
+    // Both can use a single transform on the native RGB buffer.
+    let rotated = image::imageops::rotate180(pixels);
+    let mut bytes = Vec::new();
+    image::codecs::jpeg::JpegEncoder::new_with_quality(&mut bytes, 90).encode_image(&rotated)?;
+    Ok(bytes)
 }
 
 pub fn proof(pixels: &RgbImage, lcd: bool) -> image::ImageResult<RgbImage> {
@@ -42,41 +51,38 @@ pub struct Frame {
     pub led: Led,
     pub reminder: bool,
 }
-pub type Latest = Arc<Mutex<Arc<Frame>>>;
+// The USB reader can hold a snapshot during I/O without locking the producer.
+pub type Latest = Mutex<Option<Arc<Frame>>>;
 
-fn discover(connect: bool) -> Result<Option<StreamDeck>> {
-    let api = new_hidapi()?;
-    let Some((kind, serial)) = list_devices(&api)
+fn neo_serial(devices: Vec<(Kind, String)>) -> Result<String> {
+    devices
         .into_iter()
-        .find(|(kind, _)| *kind == Kind::Neo)
-    else {
-        anyhow::bail!("Neo not detected")
-    };
-    if !connect {
-        return Ok(None);
-    }
-    Ok(Some(StreamDeck::connect(&api, kind, &serial).context(
-        "Neo unavailable. Quit Elgato Stream Deck and OpenDeck if busy",
-    )?))
+        .find_map(|(kind, serial)| (kind == Kind::Neo).then_some(serial))
+        .context("Neo not detected")
+}
+
+fn connect() -> Result<StreamDeck> {
+    let api = new_hidapi()?;
+    let serial = neo_serial(list_devices(&api))?;
+    StreamDeck::connect(&api, Kind::Neo, &serial)
+        .context("Neo unavailable. Quit Elgato Stream Deck and OpenDeck if busy")
 }
 
 pub fn diagnose() {
-    match discover(false) {
+    match new_hidapi()
+        .map_err(anyhow::Error::from)
+        .and_then(|api| neo_serial(list_devices(&api)))
+    {
         Ok(_) => println!("Neo: detected (USB not opened)"),
         Err(e) => println!("Neo: {e}"),
     }
 }
 
 fn paint(deck: &StreamDeck, frame: &Frame, old: Option<&Frame>, brightness: u8) -> Result<()> {
-    if old.is_none() {
-        deck.set_brightness(brightness)?;
-        let [r, g, b] = ORANGE;
-        deck.set_touchpoint_color(0, r, g, b)?;
-    }
     let mut dirty = false;
     for (i, key) in frame.keys.iter().enumerate() {
         if old.is_none_or(|o| o.keys[i] != *key) {
-            deck.write_image(i as u8, &encode(key, false)?)?;
+            deck.write_image(u8::try_from(i)?, &encode(key, false)?)?;
             dirty = true;
         }
     }
@@ -85,6 +91,12 @@ fn paint(deck: &StreamDeck, frame: &Frame, old: Option<&Frame>, brightness: u8) 
     }
     if old.is_none_or(|o| o.clock != frame.clock) {
         deck.write_lcd_fill(&encode(&frame.clock, true)?)?;
+    }
+    if old.is_none() {
+        // After sleep, reveal the complete frame in one brightness change.
+        deck.set_brightness(brightness)?;
+        let [r, g, b] = ORANGE;
+        deck.set_touchpoint_color(0, r, g, b)?;
     }
     Ok(())
 }
@@ -128,10 +140,9 @@ impl RightLed {
     }
 }
 
-// These are the only displays that may retain a private or misleading status.
-// Try each operation even if the previous one failed, including during unwind.
 #[derive(Debug, PartialEq)]
 enum Clear {
+    LightsOff,
     Key(u8),
     Flush,
     Led,
@@ -141,22 +152,46 @@ enum Clear {
 struct StatusGuard<F: FnMut(Clear) -> Result<()>> {
     send: F,
     reminder: bool,
+    dark: bool,
 }
 
 impl<F: FnMut(Clear) -> Result<()>> StatusGuard<F> {
-    fn clear(&mut self) {
+    fn sleep(&mut self) -> Result<()> {
+        if !self.dark {
+            (self.send)(Clear::LightsOff)?;
+            for key in 0..Kind::Neo.key_count() {
+                (self.send)(Clear::Key(key))?;
+            }
+            (self.send)(Clear::Flush)?;
+            (self.send)(Clear::Reminder)?;
+            self.reminder = false;
+            self.dark = true;
+            eprintln!("Neo: displays blanked for screen sleep");
+        }
+        Ok(())
+    }
+
+    // Clear private or misleading status on disconnect and unwind. Never
+    // relight the right LED when the deck has already been blanked.
+    fn clear(&mut self) -> Result<()> {
+        if self.dark {
+            return Ok(());
+        }
+        let mut result = Ok(());
         for action in [Clear::Key(4), Clear::Key(5), Clear::Flush, Clear::Led]
             .into_iter()
             .chain(self.reminder.then_some(Clear::Reminder))
         {
-            let _ = (self.send)(action);
+            // Evaluate every write even when retaining an earlier error.
+            result = result.and((self.send)(action));
         }
+        result
     }
 }
 
 impl<F: FnMut(Clear) -> Result<()>> Drop for StatusGuard<F> {
     fn drop(&mut self) {
-        self.clear();
+        let _ = self.clear();
     }
 }
 
@@ -192,6 +227,14 @@ impl<T: Clone> Reports<T> {
         self.meeting.cancel();
     }
 
+    fn discard(&mut self, report: StreamDeckInput) {
+        self.disconnect();
+        if let StreamDeckInput::ButtonStateChange(keys) = report {
+            self.buttons.update(&keys, |_| {});
+            self.meeting.suppress(keys.get(5).copied());
+        }
+    }
+
     // HID reports have no timestamp. A down edge buffered during a paint
     // could refer to either tile. Suppress only new edges on changed actions
     // until an idle read. Keep any target already captured on key-down.
@@ -219,18 +262,17 @@ impl<T: Clone> Reports<T> {
         interrupted: bool,
         target: &T,
         at: Instant,
-        launch: impl FnMut(crate::input::App),
+        launch: impl FnMut(crate::input::Action),
     ) -> (bool, Option<(T, bool)>) {
         if matches!(report, StreamDeckInput::NoData) {
             self.mic = MicTransition::Stable;
             self.changing_meeting = false;
         }
         if interrupted || self.draining {
-            self.meeting.cancel();
-            self.draining = interrupted || !matches!(report, StreamDeckInput::NoData);
-            if let StreamDeckInput::ButtonStateChange(keys) = report {
-                self.buttons.update(&keys, |_| {});
-                self.meeting.suppress(keys.get(5).copied());
+            if !interrupted && matches!(report, StreamDeckInput::NoData) {
+                self.draining = false;
+            } else {
+                self.discard(report);
             }
             return (false, None);
         }
@@ -249,8 +291,15 @@ impl<T: Clone> Reports<T> {
     }
 }
 
+// These outlive the USB handle. A key release or screen wake can occur
+// during discovery, and the previous input baseline must still apply.
+struct DeviceState {
+    reports: Reports<Target>,
+    screens: Screens,
+}
+
 fn session(
-    reports: &mut Reports<Target>,
+    state: &mut DeviceState,
     latest: &Latest,
     activity: &crate::live::Activity,
     brightness: u8,
@@ -258,48 +307,81 @@ fn session(
     calendar: &Arc<Monitor>,
     apps: &Launcher,
 ) -> Result<()> {
-    let deck = discover(true)?.expect("connection requested");
+    let deck = connect()?;
+    let DeviceState { reports, screens } = state;
     let stop = &activity.stop;
-    let session = activity.connect();
     let blank = encode(&RgbImage::new(96, 96), false)?;
+    let blank_lcd = encode(&RgbImage::new(248, 58), true)?;
     let mut status = StatusGuard {
-        reminder: false,
+        dark: false,
+        // The hardware can still show a reminder from a previous connection.
+        reminder: true,
         send: |action| {
             match action {
+                Clear::LightsOff => {
+                    deck.set_brightness(0)?;
+                    deck.set_touchpoint_color(0, 0, 0, 0)?;
+                    deck.set_touchpoint_color(1, 0, 0, 0)?;
+                }
                 Clear::Key(key) => deck.write_image(key, &blank)?,
                 Clear::Flush => deck.flush()?,
                 Clear::Led => {
                     let [r, g, b] = ORANGE;
                     deck.set_touchpoint_color(1, r, g, b)?;
                 }
-                Clear::Reminder => deck.write_lcd_fill(&encode(&RgbImage::new(248, 58), true)?)?,
+                Clear::Reminder => deck.write_lcd_fill(&blank_lcd)?,
             }
             Ok(())
         },
     };
+    let mut active = None;
     let mut previous: Option<Arc<Frame>> = None;
     let mut led = RightLed::new();
     let mut last = SystemTime::now();
     let mut waiting = false;
     while !stop.load(Ordering::Relaxed) {
         teams_native::pump();
+        if let Some(deadline) = screens.poll() {
+            if active.take().is_some() {
+                activity.disconnect();
+                reports.disconnect();
+                teams.reset();
+                calendar.disconnect();
+                previous = None;
+            }
+            status
+                .sleep()
+                .context("Failed to blank Neo for display sleep")?;
+            // Count time spent blanking the deck toward the next wake check.
+            // Drain queued releases without firing actions.
+            let timeout = deadline.saturating_duration_since(Instant::now());
+            reports.discard(deck.read_input(Some(timeout.max(Duration::from_millis(1))))?);
+            continue;
+        }
+        // Never start workers on a dark reconnect. Waking creates a fresh
+        // generation, so even a brief sleep invalidates the last frame.
+        let session = *active.get_or_insert_with(|| activity.connect());
         let frame = latest.lock().unwrap().clone();
         let now = SystemTime::now();
         // USB can resume before the dashboard. Blank sensitive pixels once,
         // then drain reports until a fresh frame is available.
-        let stale = frame.session != session || !fresh(frame.sampled, now);
+        let frame = frame.filter(|f| f.session == session && fresh(f.sampled, now));
         let gap = !fresh(last, now);
-        if gap || (stale && !waiting) {
-            // On reconnect, the hardware may still show an old reminder.
-            status.reminder |= previous.is_none();
-            status.clear();
+        if status.dark || gap || (frame.is_none() && !waiting) {
+            // A sleeping deck is already clear. Invalidate the paint cache
+            // either way so wake restores every surface and the brightness.
+            status
+                .clear()
+                .context("Failed to clear stale Neo displays")?;
+            status.dark = false;
+            status.reminder = false;
             previous = None;
             led = RightLed::new();
         }
-        waiting = stale;
+        waiting = frame.is_none();
         last = now;
-        if !stale {
-            if previous.as_ref().is_none_or(|p| !Arc::ptr_eq(&frame, p)) {
+        if let Some(frame) = &frame {
+            if previous.as_ref().is_none_or(|p| !Arc::ptr_eq(frame, p)) {
                 if let Some(old) = &previous {
                     reports.transition(
                         MicTransition::between(old.teams.reading, frame.teams.reading),
@@ -307,7 +389,7 @@ fn session(
                     );
                 }
                 status.reminder |= frame.reminder;
-                paint(&deck, &frame, previous.as_deref(), brightness)?;
+                paint(&deck, frame, previous.as_deref(), brightness)?;
                 status.reminder = frame.reminder;
                 if previous.is_none() {
                     eprintln!("Neo: main displayed at {brightness}% brightness");
@@ -324,12 +406,16 @@ fn session(
         if stop.load(Ordering::Relaxed) {
             break;
         }
+        let Some(frame) = frame.filter(|_| !apps.power.asleep()) else {
+            reports.discard(report);
+            continue;
+        };
         let (mic, meeting) = reports.read(
             report,
-            gap || stale || !fresh(frame.sampled, SystemTime::now()),
+            gap || !fresh(frame.sampled, SystemTime::now()),
             &frame.target,
             Instant::now(),
-            |app| apps.request(app),
+            |action| apps.request(action, session),
         );
         if mic && let Some(shown) = reports.mic.filter(frame.teams) {
             teams.press(shown);
@@ -342,7 +428,7 @@ fn session(
 }
 
 pub fn run(
-    latest: Latest,
+    latest: &Latest,
     activity: &crate::live::Activity,
     brightness: u8,
     teams: &Controller,
@@ -352,21 +438,18 @@ pub fn run(
     let stop = &activity.stop;
     // A held key may send no initial report on reconnect. Keep its latch
     // until an observed release instead of treating it as a new press.
-    let mut reports = Reports::new();
+    let mut state = DeviceState {
+        reports: Reports::new(),
+        screens: Screens::new(apps.power.clone()),
+    };
     let mut delay = 1;
     let mut previous = String::new();
     while !stop.load(Ordering::Relaxed) {
         let start = SystemTime::now();
         if let Err(err) = session(
-            &mut reports,
-            &latest,
-            activity,
-            brightness,
-            teams,
-            calendar,
-            apps,
+            &mut state, latest, activity, brightness, teams, calendar, apps,
         ) {
-            reports.disconnect();
+            state.reports.disconnect();
             activity.disconnect();
             teams.reset();
             calendar.disconnect();
@@ -380,6 +463,10 @@ pub fn run(
             // for workspace notifications, and wake immediately on shutdown.
             for _ in 0..delay {
                 teams_native::pump();
+                // A wake while unplugged must also resume release checks.
+                if apps.power.asleep() {
+                    state.screens.poll();
+                }
                 activity.wait_for_retry(Duration::from_secs(1));
                 if stop.load(Ordering::Relaxed) {
                     return;
@@ -394,6 +481,68 @@ pub fn run(
 mod tests {
     use super::*;
     use std::thread;
+
+    #[test]
+    fn neo_jpegs_match_the_device_library_byte_for_byte() {
+        for (lcd, format) in [
+            (false, Kind::Neo.key_image_format()),
+            (true, Kind::Neo.lcd_image_format().unwrap()),
+        ] {
+            let (w, h) = format.size;
+            let pixels = RgbImage::from_fn(w as u32, h as u32, |x, y| {
+                image::Rgb([x as u8, (y * 3) as u8, (x ^ y) as u8])
+            });
+            let actual = encode(&pixels, lcd).unwrap();
+            let expected = convert_image_with_format(format, pixels.into()).unwrap();
+            assert_eq!(actual, expected);
+        }
+    }
+
+    #[test]
+    fn display_sleep_blanks_every_surface_once_and_stays_dark_on_exit() {
+        let mut writes = Vec::new();
+        {
+            let mut status = StatusGuard {
+                dark: false,
+                reminder: true,
+                send: |action| {
+                    writes.push(action);
+                    Ok(())
+                },
+            };
+            status.sleep().unwrap();
+            status.sleep().unwrap();
+            assert!(status.dark);
+            assert!(!status.reminder);
+        }
+        let mut expected = vec![Clear::LightsOff];
+        expected.extend((0..8).map(Clear::Key));
+        expected.extend([Clear::Flush, Clear::Reminder]);
+        assert_eq!(writes, expected);
+    }
+
+    #[test]
+    fn held_sleep_button_cannot_put_a_waking_display_back_to_sleep() {
+        use StreamDeckInput::{ButtonStateChange, NoData};
+        let mut reports = Reports::new();
+        let mut actions = Vec::new();
+        let press =
+            |down| ButtonStateChange(vec![false, false, false, false, false, false, false, down]);
+        let mut read = |r: &mut Reports<()>, report| {
+            r.read(report, false, &(), Instant::now(), |action| {
+                actions.push(action)
+            })
+        };
+        read(&mut reports, NoData);
+        read(&mut reports, press(true));
+        reports.discard(press(false));
+        reports.discard(press(true));
+        read(&mut reports, NoData);
+        read(&mut reports, press(true));
+        read(&mut reports, press(false));
+        read(&mut reports, press(true));
+        assert_eq!(actions, [crate::input::Action::Sleep; 2]);
+    }
 
     #[test]
     fn queued_edges_during_paint_never_trigger_replacement_actions() {
@@ -568,6 +717,7 @@ mod tests {
         let mut writes = Vec::new();
         {
             let _guard = StatusGuard {
+                dark: false,
                 reminder: true,
                 send: |action| {
                     writes.push(action);
@@ -593,10 +743,43 @@ mod tests {
     }
 
     #[test]
+    fn stale_display_clear_reports_failure_after_attempting_every_write() {
+        let mut writes = Vec::new();
+        {
+            let mut status = StatusGuard {
+                dark: false,
+                reminder: true,
+                send: |action| {
+                    let failed = action == Clear::Key(4);
+                    writes.push(action);
+                    anyhow::ensure!(!failed, "simulated write failure");
+                    Ok(())
+                },
+            };
+            assert!(status.clear().is_err());
+        }
+        // The guard retries during cleanup even if the first write failed.
+        let expected = [
+            Clear::Key(4),
+            Clear::Key(5),
+            Clear::Flush,
+            Clear::Led,
+            Clear::Reminder,
+        ];
+        assert_eq!(writes.len(), 2 * expected.len());
+        assert!(
+            writes
+                .chunks(expected.len())
+                .all(|attempt| attempt == expected)
+        );
+    }
+
+    #[test]
     fn device_panic_still_attempts_all_cleanup_writes() {
         let mut writes = Vec::new();
         let failed = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             let _guard = StatusGuard {
+                dark: false,
                 reminder: false,
                 send: |action| {
                     writes.push(action);
