@@ -82,19 +82,20 @@ impl Drop for Observer {
 pub struct Store {
     _observers: [Observer; 3],
     changed: Arc<AtomicBool>,
-    woke: Arc<AtomicBool>,
     events: Retained<EKEventStore>,
 }
 
 impl Store {
     pub fn new() -> Self {
+        Self::with_flags(Arc::default(), Arc::default())
+    }
+
+    pub fn with_flags(changed: Arc<AtomicBool>, woke: Arc<AtomicBool>) -> Self {
         // SAFETY: these are the AppKit singleton and its notification center.
         // EventKit and Foundation use the default center instead.
         autoreleasepool(|_| unsafe {
             let events = EKEventStore::new();
             let center = NSWorkspace::sharedWorkspace().notificationCenter();
-            let changed = Arc::new(AtomicBool::new(false));
-            let woke = Arc::new(AtomicBool::new(false));
             let observers = [
                 Observer::new(
                     NSNotificationCenter::defaultCenter(),
@@ -111,7 +112,6 @@ impl Store {
             Self {
                 _observers: observers,
                 changed,
-                woke,
                 events,
             }
         })
@@ -146,10 +146,6 @@ impl Store {
         self.changed.swap(false, Ordering::AcqRel)
     }
 
-    pub fn woke(&self) -> bool {
-        self.woke.swap(false, Ordering::AcqRel)
-    }
-
     pub fn fetch(
         &self,
         from: i64,
@@ -168,7 +164,7 @@ impl Store {
                 .iter()
             {
                 let info = calendar(&object);
-                if !info.excluded && (cfg.ids.is_empty() || cfg.ids.contains(&info.id)) {
+                if info.selected(cfg) {
                     selected.push(object);
                 }
                 calendars.push(info);
@@ -177,28 +173,50 @@ impl Store {
                 require_access()?;
                 return Ok((calendars, Agenda::default()));
             }
-            let predicate = self
-                .events
-                .predicateForEventsWithStartDate_endDate_calendars(
-                    &NSDate::dateWithTimeIntervalSince1970(from as f64),
-                    &NSDate::dateWithTimeIntervalSince1970(to as f64),
-                    Some(&NSArray::from_retained_slice(&selected)),
-                );
-            // Apple's header documents a possible nil result despite the
-            // nonnull annotation. Keep failure distinct from an empty agenda.
-            let rows: Option<Retained<NSArray<EKEvent>>> =
-                msg_send![&*self.events, eventsMatchingPredicate: &*predicate];
-            require_access()?;
-            let rows = rows.ok_or(Access::Unavailable)?;
+            let selected = NSArray::from_retained_slice(&selected);
             let mut projection = Projection::new(&calendars, cfg, from, to);
-            for row in rows.iter() {
-                project(&row, &mut projection);
+            for window in windows(from, to) {
+                // Release each native result set before materializing the next.
+                autoreleasepool(|_| -> Result<(), Access> {
+                    let predicate = self
+                        .events
+                        .predicateForEventsWithStartDate_endDate_calendars(
+                            &NSDate::dateWithTimeIntervalSince1970(window.start as f64),
+                            &NSDate::dateWithTimeIntervalSince1970(window.end as f64),
+                            Some(&selected),
+                        );
+                    // Apple's header documents a possible nil result despite the
+                    // nonnull annotation. Keep failure distinct from an empty agenda.
+                    let rows: Option<Retained<NSArray<EKEvent>>> =
+                        msg_send![&*self.events, eventsMatchingPredicate: &*predicate];
+                    require_access()?;
+                    let rows = rows.ok_or(Access::Unavailable)?;
+                    for row in rows.iter() {
+                        project(&row, &mut projection, &window, from);
+                    }
+                    Ok(())
+                })?;
             }
             require_access()?;
             let agenda = projection.finish();
             Ok((calendars, agenda))
         })
     }
+}
+
+// Fit the default week and its prefetch in one query.
+const WINDOW_SECONDS: i64 = 8 * 86_400;
+
+fn windows(from: i64, to: i64) -> impl Iterator<Item = std::ops::Range<i64>> {
+    (from..to)
+        .step_by(WINDOW_SECONDS as usize)
+        .map(move |start| start..(start + WINDOW_SECONDS).min(to))
+}
+
+// EventKit reports long events again in every window they overlap. Include
+// meetings already underway at the start of the query only in its first batch.
+fn belongs_to(window: &std::ops::Range<i64>, from: i64, start: i64) -> bool {
+    window.contains(&start.max(from))
 }
 
 fn require_access() -> Result<(), Access> {
@@ -229,6 +247,19 @@ fn special_name(name: &str) -> bool {
         || name.contains("святкові дні")
 }
 
+impl Calendar {
+    pub(super) fn selected(&self, cfg: &Config) -> bool {
+        if self.excluded {
+            return false;
+        }
+        if cfg.ids.is_empty() {
+            !special_name(&self.name)
+        } else {
+            cfg.ids.contains(&self.id)
+        }
+    }
+}
+
 fn calendar(row: &EKCalendar) -> Calendar {
     // SAFETY: only read properties of a calendar from calendarsForEntityType.
     unsafe {
@@ -246,8 +277,7 @@ fn calendar(row: &EKCalendar) -> Calendar {
         Calendar {
             id: row.calendarIdentifier().to_string(),
             excluded: row.r#type() == EKCalendarType::Birthday
-                || source == Some(EKSourceType::Birthdays)
-                || special_name(&name),
+                || source == Some(EKSourceType::Birthdays),
             name,
             account: account.into(),
         }
@@ -256,12 +286,19 @@ fn calendar(row: &EKCalendar) -> Calendar {
 
 // Drain temporary conversions per occurrence. Each string slice is consumed
 // inside its pool, and the projection keeps only the final owned values.
-fn project(row: &EKEvent, projection: &mut Projection<'_>) {
-    // SAFETY: row belongs to this fetch, title may be absent, and to_str
-    // receives the innermost pool for the lifetime of the borrowed NSString.
-    autoreleasepool(|pool| unsafe {
+fn project(
+    row: &EKEvent,
+    projection: &mut Projection<'_>,
+    window: &std::ops::Range<i64>,
+    from: i64,
+) {
+    // SAFETY: row belongs to this fetch and its title may be absent.
+    autoreleasepool(|_| unsafe {
         let Some(event) = event(row) else { return };
-        let extract = |s: Retained<NSString>| links::extract(s.to_str(pool));
+        if !belongs_to(window, from, event.start) {
+            return;
+        }
+        let extract = |s: Retained<NSString>| extract_link(&s);
         projection.push(
             event,
             || {
@@ -280,11 +317,33 @@ fn project(row: &EKEvent, projection: &mut Projection<'_>) {
     });
 }
 
+const FIELD_UNITS: usize = 65_536;
+
+fn extract_link(field: &NSString) -> Option<links::JoinLink> {
+    autoreleasepool(|pool| {
+        let truncated = field.len_utf16() > FIELD_UNITS;
+        let prefix = truncated.then(|| {
+            // Avoid cutting through a surrogate pair at the prefix boundary.
+            let high = (0xd800..=0xdbff).contains(&field.characterAtIndex(FIELD_UNITS - 1));
+            field.substringToIndex(FIELD_UNITS - usize::from(high))
+        });
+        // SAFETY: use the borrowed string within its innermost pool and
+        // while the original field or retained prefix is still alive.
+        let text = unsafe { prefix.as_deref().unwrap_or(field).to_str(pool) };
+        if truncated {
+            // Never hand off a partial link or silently truncate a passcode.
+            links::extract(&text[..text.rfind(links::delimiter)?])
+        } else {
+            links::extract(text)
+        }
+    })
+}
+
 fn display_title(title: Option<&NSString>) -> String {
-    // Decode on demand to avoid allocating UTF-8 for the entire title.
+    // Cap the input as well as the normalized output, even for whitespace.
     let units = title
         .into_iter()
-        .flat_map(|s| (0..s.len_utf16()).map(|i| s.characterAtIndex(i)));
+        .flat_map(|s| (0..s.len_utf16().min(2048)).map(|i| s.characterAtIndex(i)));
     normalized_title(char::decode_utf16(units).map(|c| c.unwrap_or(char::REPLACEMENT_CHARACTER)))
 }
 
@@ -323,6 +382,43 @@ mod tests {
         let title = NSString::from_str(&format!("{prefix}🍏B"));
         assert_eq!(display_title(Some(&title)), format!("{prefix}🍏"));
         assert_eq!(display_title(None), "Meeting");
+        let padded = NSString::from_str(&format!("{}later", " ".repeat(2048)));
+        assert_eq!(display_title(Some(&padded)), "Meeting");
+    }
+
+    #[test]
+    fn oversized_fields_keep_complete_links_only() {
+        let link = "https://meet.google.com/abc-defg-hij";
+        let inspect = |s: String| extract_link(&NSString::from_str(&s));
+        let early = format!("{link} {}🍏", " ".repeat(FIELD_UNITS - link.len() - 2));
+        assert!(inspect(early).is_some());
+        assert!(inspect(format!("{} {link}", "x".repeat(FIELD_UNITS))).is_none());
+        let prefix = " ".repeat(FIELD_UNITS - link.len());
+        assert!(inspect(format!("{prefix}{link}")).is_some());
+        assert!(inspect(format!("{prefix}{link}?authuser=1")).is_none());
+    }
+
+    #[test]
+    fn query_batches_partition_long_and_boundary_events_once() {
+        let from = 100;
+        let to = from + 365 * 86_400;
+        let ranges = windows(from, to).collect::<Vec<_>>();
+        assert_eq!(ranges.len(), 46);
+        assert_eq!(ranges.last().unwrap().end, to);
+        assert!(ranges.iter().all(|w| w.end - w.start <= WINDOW_SECONDS));
+        for start in [
+            from - 60,
+            from,
+            from + WINDOW_SECONDS - 1,
+            from + WINDOW_SECONDS,
+            to - 1,
+        ] {
+            assert_eq!(
+                ranges.iter().filter(|w| belongs_to(w, from, start)).count(),
+                1
+            );
+        }
+        assert!(!ranges.iter().any(|w| belongs_to(w, from, to)));
     }
 
     #[test]

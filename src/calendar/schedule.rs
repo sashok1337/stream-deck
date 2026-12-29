@@ -3,6 +3,15 @@ use chrono::{DateTime, TimeZone};
 use std::collections::HashSet;
 use std::sync::Arc;
 
+impl View {
+    pub(crate) const PROGRESS_WIDTH: u32 = 84;
+
+    pub(crate) fn progress_px(elapsed: i64, duration: i64) -> u32 {
+        let total = duration.max(1);
+        ((elapsed.clamp(0, total) * i64::from(Self::PROGRESS_WIDTH) + total / 2) / total) as u32
+    }
+}
+
 pub(super) struct Meeting {
     pub id: String,
     pub start: i64,
@@ -28,11 +37,11 @@ impl Meeting {
             .expect("verified timestamp");
         let delta = self.start - now.timestamp();
         let duration = self.end - self.start;
-        // Keep the cache key unchanged between visible minute transitions.
+        // Quantize the countdown label independently of the progress bar.
         let seconds = if delta > cfg.upcoming {
             (delta + 59) / 60 * 60
         } else if delta < 0 && duration + delta < 60 {
-            1 - duration
+            (59 - duration).min(0)
         } else if delta < 0 {
             ((delta + duration + 59) / 60 * 60 - duration).min(0)
         } else {
@@ -45,6 +54,7 @@ impl Meeting {
             days: (start.date_naive() - now.date_naive()).num_days().max(0),
             seconds,
             duration,
+            progress: View::progress_px(-delta, duration),
             call: in_call && self.provider() == Provider::Teams && delta <= 0,
             upcoming: cfg.upcoming,
             imminent: cfg.imminent,
@@ -102,7 +112,7 @@ impl<'a> Projection<'a> {
     pub fn new(calendars: &'a [Calendar], cfg: &'a Config, now: i64, until: i64) -> Self {
         let eligible = calendars
             .iter()
-            .filter(|c| !c.excluded && (cfg.ids.is_empty() || cfg.ids.contains(&c.id)))
+            .filter(|c| c.selected(cfg))
             .map(|c| c.id.as_str())
             .collect();
         Self {
@@ -195,24 +205,30 @@ impl<'a> Projection<'a> {
 }
 
 impl Agenda {
-    pub fn next(&self, now: i64) -> Option<&Arc<Meeting>> {
-        self.meetings
-            .iter()
-            .filter(|m| m.start > now)
-            .min_by_key(|m| (m.start, m.priority, &m.calendar, &m.id))
-    }
-
-    pub fn select(&self, now: i64, imminent: i64) -> Option<&Arc<Meeting>> {
-        let active = self
-            .meetings
-            .iter()
-            .filter(|m| m.start <= now && now < m.end)
-            .min_by_key(|m| (m.priority, std::cmp::Reverse(m.start), &m.calendar, &m.id));
-        let next = self.next(now);
-        if next.is_some_and(|m| m.start - now <= imminent) {
-            next
-        } else {
-            active.or(next)
+    /// The displayed meeting and the next occurrence eligible for reminders.
+    pub fn selection(
+        &self,
+        now: i64,
+        cfg: &Config,
+    ) -> (Option<&Arc<Meeting>>, Option<&Arc<Meeting>>) {
+        let split = self.meetings.partition_point(|m| m.start <= now);
+        let (started, future) = self.meetings.split_at(split);
+        let next = future
+            .first()
+            .filter(|m| m.start - now <= cfg.visible_seconds())
+            .and_then(|first| {
+                future
+                    .iter()
+                    .take_while(|m| m.start == first.start)
+                    .min_by_key(|m| (m.priority, &m.calendar, &m.id))
+            });
+        if next.is_some_and(|m| m.start - now <= cfg.imminent) {
+            return (next, next);
         }
+        let active = started
+            .iter()
+            .filter(|m| now < m.end)
+            .min_by_key(|m| (m.priority, std::cmp::Reverse(m.start), &m.calendar, &m.id));
+        (active.or(next), next)
     }
 }

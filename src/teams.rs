@@ -61,15 +61,6 @@ struct Plan {
 }
 
 impl Reading {
-    fn sample(enabled: bool) -> Self {
-        Self {
-            state: native::state(enabled),
-            generation: native::generation(),
-            inputs: audio::state(),
-            devices: audio::generation(),
-        }
-    }
-
     // The key shows Core Audio alone. Teams may follow the requested
     // direction, but must never reverse it or make an N/A key actionable.
     fn plan(self) -> Option<Plan> {
@@ -86,11 +77,56 @@ impl Reading {
     }
 }
 
+// Keep observation time out of Reading equality. A later observation with
+// identical device and meeting generations may confirm a displayed reading.
+#[derive(Clone, Copy, Debug)]
+pub struct Sample {
+    pub reading: Reading,
+    sampled: SystemTime,
+}
+
+impl Default for Sample {
+    fn default() -> Self {
+        Self {
+            reading: Reading::default(),
+            sampled: SystemTime::UNIX_EPOCH,
+        }
+    }
+}
+
+impl Sample {
+    fn collect(enabled: bool) -> Self {
+        // Count time blocked in native calls, including a sleep mid-scan.
+        let sampled = SystemTime::now();
+        let reading = Reading {
+            state: native::state(enabled),
+            generation: native::generation(),
+            inputs: audio::state(),
+            devices: audio::generation(),
+        };
+        Self { reading, sampled }
+    }
+
+    fn fresh(self, now: SystemTime) -> bool {
+        now.duration_since(self.sampled)
+            .is_ok_and(|age| age <= Duration::from_secs(2))
+    }
+}
+
 #[derive(Clone, Copy)]
-pub struct Press(Reading, SystemTime);
+pub struct Press(Sample, SystemTime);
+
+impl Press {
+    fn fresh(self, now: SystemTime) -> bool {
+        self.0.fresh(now)
+            && now
+                .duration_since(self.1)
+                .is_ok_and(|age| age < Duration::from_secs(1))
+    }
+}
 
 pub struct Controller {
-    pub reading: Mutex<Reading>,
+    latest: Mutex<Sample>,
     tx: SyncSender<Press>,
 }
 
@@ -99,15 +135,30 @@ impl Controller {
         let (tx, rx) = mpsc::sync_channel(1);
         (
             Self {
-                reading: Mutex::default(),
+                latest: Mutex::default(),
                 tx,
             },
             rx,
         )
     }
-    pub fn press(&self, shown: Reading) {
-        if shown.plan().is_some() {
-            let _ = self.tx.try_send(Press(shown, SystemTime::now()));
+
+    pub fn current(&self) -> Sample {
+        let mut sample = self.latest.lock().unwrap();
+        Self::expire(&mut sample, SystemTime::now());
+        *sample
+    }
+
+    fn expire(sample: &mut Sample, now: SystemTime) {
+        // Invalidate permanently so a wall clock correction cannot revive it.
+        if !sample.fresh(now) {
+            *sample = Sample::default();
+        }
+    }
+
+    pub fn press(&self, shown: Sample) {
+        let now = SystemTime::now();
+        if shown.fresh(now) && shown.reading.plan().is_some() {
+            let _ = self.tx.try_send(Press(shown, now));
         }
     }
 }
@@ -139,37 +190,51 @@ impl Gate {
         }
         actual
     }
-    fn accept(&self, Press(shown, when): Press, actual: Reading) -> bool {
-        self.pending.is_none()
-            && actual.plan().is_some()
-            && shown == actual
-            && when.elapsed().is_ok_and(|d| d < Duration::from_secs(1))
+    fn authorize(&self, press: Press, actual: Sample, now: SystemTime) -> Option<Plan> {
+        if !press.fresh(now) || !actual.fresh(now) {
+            return None;
+        }
+        let shown = press.0.reading;
+        let actual = actual.reading;
+        let mut plan = shown.plan()?;
+        if shown.inputs != actual.inputs || shown.devices != actual.devices {
+            return None;
+        }
+        // Uncertain Teams state may block an unmute or AX action, but a
+        // fresh local mute must work even during pending AX confirmation.
+        if self.pending.is_some() || shown != actual {
+            if !plan.mute {
+                return None;
+            }
+            plan.toggle_teams = false;
+        }
+        Some(plan)
     }
 
     fn dispatch(
         &mut self,
         controller: &Controller,
         press: Press,
-        actual: Reading,
-        refresh: impl FnOnce() -> Reading,
+        actual: Sample,
+        refresh: impl FnOnce() -> Sample,
         set_inputs: impl FnOnce(Inputs, bool) -> bool,
         toggle: impl FnOnce(State) -> bool,
     ) {
-        let Some(plan) = actual.plan() else { return };
-        if !self.accept(press, actual) {
+        let Some(plan) = self.authorize(press, actual, SystemTime::now()) else {
             return;
-        }
+        };
+        let actual = actual.reading;
         // The worker may have waited for a press after sampling. Recheck
         // both generations, the states and the age after the AX scan.
         if !plan.mute {
             let fresh = refresh();
-            if !self.accept(press, fresh) {
-                *controller.reading.lock().unwrap() = fresh;
+            if self.authorize(press, fresh, SystemTime::now()).is_none() {
+                *controller.latest.lock().unwrap() = fresh;
                 eprintln!("Microphone or meeting changed, or press expired. Unmute cancelled.");
                 return;
             }
         }
-        *controller.reading.lock().unwrap() = Reading::default();
+        *controller.latest.lock().unwrap() = Sample::default();
         if !set_inputs(actual.inputs, plan.mute) {
             eprintln!("Could not confirm all microphone controls. Check --doctor.");
             if !plan.mute {
@@ -190,23 +255,26 @@ pub fn run(controller: &Controller, rx: Receiver<Press>, stop: &AtomicBool) {
     let enabled = enabled();
     let mut gate = Gate::default();
     while !stop.load(Ordering::Relaxed) {
-        let actual = Reading::sample(enabled);
-        *controller.reading.lock().unwrap() = gate.update(actual, Instant::now());
+        let actual = Sample::collect(enabled);
+        *controller.latest.lock().unwrap() = Sample {
+            reading: gate.update(actual.reading, Instant::now()),
+            ..actual
+        };
         let delay = if gate.pending.is_some() { 100 } else { 400 };
         if let Ok(press) = rx.recv_timeout(Duration::from_millis(delay))
             && !stop.load(Ordering::Relaxed)
         {
+            let still_valid = || !stop.load(Ordering::Relaxed) && press.fresh(SystemTime::now());
             gate.dispatch(
                 controller,
                 press,
                 actual,
-                || Reading::sample(enabled),
-                |inputs, mute| !stop.load(Ordering::Relaxed) && audio::set(inputs, mute),
+                || Sample::collect(enabled),
+                |inputs, mute| still_valid() && audio::set(inputs, mute, still_valid),
                 |state| {
                     enabled
                         && native::toggle(state, || {
-                            !stop.load(Ordering::Relaxed)
-                                && (state == State::Live || audio::still_live())
+                            (state == State::Live || audio::still_live()) && still_valid()
                         })
                 },
             );
@@ -225,6 +293,13 @@ mod tests {
             ..Reading::default()
         }
     }
+    fn sample(reading: Reading) -> Sample {
+        Sample {
+            reading,
+            sampled: SystemTime::now(),
+        }
+    }
+
     #[test]
     fn system_toggle_without_teams_and_with_ax_disabled() {
         for state in [State::Closed, State::Idle, State::Unknown] {
@@ -282,11 +357,11 @@ mod tests {
                 ..reading(state)
             };
             assert_eq!(unavailable.plan(), None);
-            ctl.press(unavailable);
+            ctl.press(sample(unavailable));
         }
         assert!(rx.try_recv().is_err());
         for _ in 0..10 {
-            ctl.press(reading(State::Muted));
+            ctl.press(sample(reading(State::Muted)));
         }
         assert_eq!(rx.try_iter().count(), 1);
     }
@@ -314,16 +389,16 @@ mod tests {
                 ..muted
             },
         ] {
-            ctl.press(muted);
+            ctl.press(sample(muted));
             Gate::default().dispatch(
                 &ctl,
                 rx.try_recv().unwrap(),
-                muted,
-                || fresh,
+                sample(muted),
+                || sample(fresh),
                 |_, _| panic!("stale press wrote to HAL"),
                 |_| panic!("stale press toggled Teams"),
             );
-            assert_eq!(*ctl.reading.lock().unwrap(), fresh);
+            assert_eq!(ctl.current().reading, fresh);
         }
     }
 
@@ -333,12 +408,12 @@ mod tests {
         let muted = reading(State::Muted);
         for confirmed in [false, true] {
             let mut gate = Gate::default();
-            ctl.press(muted);
+            ctl.press(sample(muted));
             gate.dispatch(
                 &ctl,
                 rx.try_recv().unwrap(),
-                muted,
-                || muted,
+                sample(muted),
+                || sample(muted),
                 |inputs, mute| {
                     assert_eq!(inputs, Inputs::Muted);
                     assert!(!mute);
@@ -357,29 +432,146 @@ mod tests {
     fn confirm_once_reject_stale_wrong_target_and_changed_state() {
         let muted = reading(State::Muted);
         let live = reading(State::Live);
-        let press = || Press(muted, SystemTime::now());
         let mut gate = Gate::default();
-        assert!(!gate.accept(press(), live));
-        assert!(!gate.accept(
-            press(),
+        let accepted = |gate: &Gate, shown, actual| {
+            let press = Press(sample(shown), SystemTime::now());
+            gate.authorize(press, sample(actual), SystemTime::now())
+                .is_some()
+        };
+        assert!(!accepted(&gate, muted, live));
+        assert!(!accepted(
+            &gate,
+            muted,
             Reading {
                 generation: 2,
                 ..muted
             }
         ));
-        assert!(!gate.accept(
-            Press(muted, SystemTime::now() - Duration::from_secs(2)),
-            muted
-        ));
-        assert!(gate.accept(press(), muted));
+        assert!(accepted(&gate, muted, muted));
         let now = Instant::now();
         gate.pending = Some((muted, now + Duration::from_secs(3)));
         assert_eq!(gate.update(muted, now).state, State::Unknown);
-        assert!(!gate.accept(press(), muted));
+        assert!(!accepted(&gate, muted, muted));
         assert_eq!(gate.update(live, now), live);
-        assert!(gate.accept(Press(live, SystemTime::now()), live));
+        assert!(accepted(&gate, live, live));
         gate.pending = Some((live, now));
         assert_eq!(gate.update(live, now).state, State::Unknown);
         assert!(gate.pending.is_none());
+    }
+
+    #[test]
+    fn local_mute_survives_pending_confirmation_process_and_meeting_changes() {
+        let (ctl, rx) = Controller::new();
+        for (shown, actual, generation, pending) in [
+            (State::Unknown, State::Muted, 1, true),
+            (State::Live, State::Live, 1, true),
+            (State::Closed, State::Unknown, 1, false),
+            (State::Live, State::Live, 2, false),
+        ] {
+            let live = Reading {
+                inputs: Inputs::Live,
+                ..reading(shown)
+            };
+            let current = Reading {
+                state: actual,
+                generation,
+                ..live
+            };
+            let mut gate = Gate::default();
+            if pending {
+                gate.pending = Some((
+                    reading(State::Muted),
+                    Instant::now() + Duration::from_secs(3),
+                ));
+            }
+            ctl.press(sample(live));
+            let mut writes = 0;
+            gate.dispatch(
+                &ctl,
+                rx.try_recv().unwrap(),
+                sample(current),
+                || panic!("local mute waited for another Teams scan"),
+                |inputs, mute| {
+                    assert_eq!(inputs, Inputs::Live);
+                    assert!(mute);
+                    writes += 1;
+                    true
+                },
+                |_| panic!("uncertain Teams action"),
+            );
+            assert_eq!(writes, 1);
+            assert_eq!(gate.pending.is_some(), pending);
+        }
+    }
+
+    #[test]
+    fn stale_or_changed_microphone_cannot_dispatch_in_either_direction() {
+        let (ctl, rx) = Controller::new();
+        let gate = Gate::default();
+        let now = SystemTime::now();
+        for inputs in [
+            Inputs::Live,
+            Inputs::Mixed,
+            Inputs::Muted,
+            Inputs::PartialMuted,
+        ] {
+            let actual = Sample {
+                reading: Reading {
+                    inputs,
+                    ..reading(State::Muted)
+                },
+                sampled: now,
+            };
+            let stale = Sample {
+                sampled: now - Duration::from_secs(3),
+                ..actual
+            };
+            ctl.press(stale);
+            assert!(rx.try_recv().is_err());
+            let press = Press(actual, now);
+            assert_eq!(gate.authorize(press, stale, now), None);
+            assert_eq!(gate.authorize(Press(stale, now), actual, now), None);
+            assert_eq!(
+                gate.authorize(press, actual, now + Duration::from_secs(1)),
+                None
+            );
+            assert_eq!(
+                gate.authorize(press, actual, now - Duration::from_millis(1)),
+                None
+            );
+            let mut changed = actual;
+            changed.reading.devices += 1;
+            assert_eq!(gate.authorize(press, changed, now), None);
+            changed = actual;
+            changed.reading.inputs = Inputs::Unavailable;
+            assert_eq!(gate.authorize(press, changed, now), None);
+        }
+    }
+
+    #[test]
+    fn stalled_microphone_expires_even_when_display_refreshes() {
+        let (controller, _) = Controller::new();
+        let muted = sample(reading(State::Muted));
+        *controller.latest.lock().unwrap() = Sample {
+            sampled: muted.sampled - Duration::from_secs(3),
+            ..muted
+        };
+        assert_eq!(controller.current().reading.inputs, Inputs::Unavailable);
+        *controller.latest.lock().unwrap() = muted;
+        assert_eq!(controller.current().reading.inputs, Inputs::Muted);
+        let limit = muted.sampled + Duration::from_secs(2);
+        let mut displayed = muted;
+        Controller::expire(&mut displayed, limit);
+        assert_eq!(displayed.reading, muted.reading);
+        for at in [
+            limit + Duration::from_nanos(1),
+            muted.sampled - Duration::from_secs(1),
+        ] {
+            displayed = muted;
+            Controller::expire(&mut displayed, at);
+            assert_eq!(displayed.reading.inputs, Inputs::Unavailable);
+            Controller::expire(&mut displayed, muted.sampled);
+            assert_eq!(displayed.reading, Reading::default());
+        }
     }
 }

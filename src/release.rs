@@ -6,10 +6,44 @@ use std::{
     path::{Path, PathBuf},
 };
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-struct Build {
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct FileId {
     device: u64,
     inode: u64,
+}
+
+impl FileId {
+    fn running() -> Option<Self> {
+        // Ask the kernel about the mapped executable. The path returned by
+        // current_exe() may already refer to a different build after rename.
+        let mut info = std::mem::MaybeUninit::<libc::proc_regionwithpathinfo>::zeroed();
+        let size = size_of_val(&info) as i32;
+        // SAFETY: this function is in the main executable's text segment.
+        // PROC_PIDREGIONPATHINFO writes the matching libc structure. Inspect
+        // it only after the kernel reports a complete write.
+        let stat = unsafe {
+            if libc::proc_pidinfo(
+                libc::getpid(),
+                libc::PROC_PIDREGIONPATHINFO,
+                Self::running as *const () as u64,
+                info.as_mut_ptr().cast(),
+                size,
+            ) != size
+            {
+                return None;
+            }
+            info.assume_init().prp_vip.vip_vi.vi_stat
+        };
+        (stat.vst_ino != 0).then_some(Self {
+            device: stat.vst_dev.into(),
+            inode: stat.vst_ino,
+        })
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct Build {
+    file: FileId,
     size: u64,
     modified: std::time::SystemTime,
 }
@@ -21,8 +55,10 @@ impl Build {
             return None;
         }
         Some(Self {
-            device: meta.dev(),
-            inode: meta.ino(),
+            file: FileId {
+                device: meta.dev(),
+                inode: meta.ino(),
+            },
             size: meta.len(),
             modified: meta.modified().ok()?,
         })
@@ -31,14 +67,17 @@ impl Build {
 
 pub struct Watcher {
     link: PathBuf,
-    running: Build,
+    running: FileId,
     pending: Option<Build>,
 }
 
 impl Watcher {
     pub fn from_env() -> Option<Self> {
         let link = PathBuf::from(std::env::var_os("NEO_WATCH_RELEASE")?);
-        let running = Build::at(&std::env::current_exe().ok()?)?;
+        let running = FileId::running().or_else(|| {
+            // Restricted environments may deny process inspection.
+            Some(Build::at(&std::env::current_exe().ok()?)?.file)
+        })?;
         link.is_absolute().then_some(Self {
             link,
             running,
@@ -49,7 +88,7 @@ impl Watcher {
     pub fn replaced(&mut self) -> bool {
         // Cargo can temporarily remove its output while relinking. Require
         // two consecutive observations of the same new executable.
-        let next = Build::at(&self.link).filter(|build| *build != self.running);
+        let next = Build::at(&self.link).filter(|build| build.file != self.running);
         let ready = next.is_some() && self.pending == next;
         self.pending = next;
         ready
@@ -60,6 +99,44 @@ impl Watcher {
 mod tests {
     use super::*;
     use std::os::unix::fs::{PermissionsExt, symlink};
+
+    #[test]
+    fn mapped_executable_identity_matches_current_file() {
+        let exe = std::env::current_exe().unwrap();
+        assert_eq!(FileId::running().unwrap(), Build::at(&exe).unwrap().file);
+    }
+
+    #[test]
+    fn replacement_before_watcher_start_is_still_detected() {
+        const CHILD: &str = "NEO_TEST_REPLACED_AT_START";
+        if std::env::var_os(CHILD).is_some() {
+            // Only rename the isolated test copy, after exec and before
+            // constructing the watcher. Keep its original inode mapped.
+            let exe = std::env::current_exe().unwrap();
+            let dir = exe.parent().unwrap();
+            assert_eq!(exe.file_name().unwrap(), "neo-test-copy");
+            fs::rename(&exe, dir.join("old")).unwrap();
+            fs::rename(dir.join("replacement"), &exe).unwrap();
+            let mut watcher = Watcher::from_env().unwrap();
+            assert!(!watcher.replaced());
+            assert!(watcher.replaced());
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let exe = dir.path().join("neo-test-copy");
+        fs::copy(std::env::current_exe().unwrap(), &exe).unwrap();
+        fs::copy(&exe, dir.path().join("replacement")).unwrap();
+        let status = std::process::Command::new(&exe)
+            .args([
+                "--exact",
+                "release::tests::replacement_before_watcher_start_is_still_detected",
+            ])
+            .env(CHILD, "1")
+            .env("NEO_WATCH_RELEASE", &exe)
+            .status()
+            .unwrap();
+        assert!(status.success());
+    }
 
     #[test]
     fn follows_symlink_and_waits_for_a_stable_executable() {
@@ -74,7 +151,7 @@ mod tests {
         symlink(&target, &link).unwrap();
         let mut watcher = Watcher {
             link,
-            running: Build::at(&target).unwrap(),
+            running: Build::at(&target).unwrap().file,
             pending: None,
         };
         assert!(!watcher.replaced());

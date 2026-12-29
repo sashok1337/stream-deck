@@ -4,6 +4,31 @@ use std::collections::VecDeque;
 pub const SAMPLES: usize = 60;
 const STALE_AFTER: i64 = 15 * 60;
 
+#[derive(Clone, Copy)]
+pub enum Period {
+    Session,
+    Week,
+}
+
+impl Period {
+    pub fn accepts(self, window: &Window) -> bool {
+        // Allow one minute for provider rounding and clock skew. Compare to
+        // the observation, so a bad cached reset cannot age into validity.
+        const TOLERANCE: i64 = 60;
+        let duration = match self {
+            Self::Session => 5 * 3600,
+            Self::Week => 7 * 86400,
+        };
+        match window.reset {
+            Some(reset) => {
+                reset <= window.observed_ms / 1000 + duration + TOLERANCE
+                    && Window::new(window.used, reset, window.observed_ms).is_some()
+            }
+            None => matches!(self, Self::Session) && window.used == 0. && window.observed_ms > 0,
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq)]
 pub struct Window {
     pub used: f64,

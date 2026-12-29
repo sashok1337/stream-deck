@@ -2,7 +2,7 @@ use crate::{
     calendar::{Led, Monitor, Target},
     input::{Buttons, Launcher, MeetingButton},
     render::{Keys, ORANGE},
-    teams::{Controller, Reading},
+    teams::{Controller, Sample},
     teams_native,
 };
 use anyhow::{Context, Result};
@@ -39,8 +39,8 @@ pub fn proof(pixels: &RgbImage, lcd: bool) -> image::ImageResult<RgbImage> {
 pub struct Frame {
     pub sampled: SystemTime,
     pub keys: Keys,
-    pub clock: RgbImage,
-    pub teams: Reading,
+    pub clock: Arc<RgbImage>,
+    pub teams: Sample,
     pub target: Target,
     pub led: Led,
     pub reminder: bool,
@@ -168,6 +168,50 @@ fn fresh(sampled: SystemTime, now: SystemTime) -> bool {
         .is_ok_and(|age| age <= Duration::from_secs(2))
 }
 
+// Frame freshness says nothing about the age of reports in the HID queue.
+// Consume transitions without firing actions until an idle read on a fresh
+// frame. Keep the latches set for any keys still held at that point.
+struct Reports<T> {
+    buttons: Buttons,
+    meeting: MeetingButton<T>,
+    draining: bool,
+}
+
+impl<T: Clone> Reports<T> {
+    fn new() -> Self {
+        Self {
+            buttons: Buttons::default(),
+            meeting: MeetingButton::new(),
+            draining: true,
+        }
+    }
+
+    fn read(
+        &mut self,
+        report: StreamDeckInput,
+        interrupted: bool,
+        target: &T,
+        at: Instant,
+        launch: impl FnMut(crate::input::App),
+    ) -> (bool, Option<(T, bool)>) {
+        if interrupted || self.draining {
+            self.meeting.cancel();
+            self.draining = interrupted || !matches!(report, StreamDeckInput::NoData);
+            if let StreamDeckInput::ButtonStateChange(keys) = report {
+                self.buttons.update(&keys, |_| {});
+                self.meeting.suppress(keys.get(5).copied());
+            }
+            return (false, None);
+        }
+        let (mic, down) = if let StreamDeckInput::ButtonStateChange(keys) = report {
+            (self.buttons.update(&keys, launch), keys.get(5).copied())
+        } else {
+            (false, None)
+        };
+        (mic, self.meeting.update(down, target, at))
+    }
+}
+
 fn session(
     latest: &Latest,
     stop: &AtomicBool,
@@ -194,8 +238,7 @@ fn session(
         },
     };
     let mut previous: Option<Arc<Frame>> = None;
-    let mut buttons = Buttons::default();
-    let mut meeting = MeetingButton::new();
+    let mut reports = Reports::new();
     let mut led = RightLed::new();
     let mut last = SystemTime::now();
     let mut waiting = false;
@@ -206,12 +249,12 @@ fn session(
         // USB can resume before the dashboard. Blank sensitive pixels once,
         // then drain reports until a fresh frame is available.
         let stale = !fresh(frame.sampled, now);
-        if !fresh(last, now) || (stale && !waiting) {
+        let gap = !fresh(last, now);
+        if gap || (stale && !waiting) {
             // On reconnect, the hardware may still show an old reminder.
             status.reminder |= previous.is_none();
             status.clear();
             previous = None;
-            meeting.cancel();
             led = RightLed::new();
         }
         waiting = stale;
@@ -233,24 +276,20 @@ fn session(
         let report = deck.read_input(Some(Duration::from_millis(40)))?;
         // Sleep can also span a blocking HID read. Never bind a queued
         // press or an unfinished hold to an outdated invitation.
-        if stop.load(Ordering::Relaxed) || stale || !fresh(frame.sampled, SystemTime::now()) {
-            meeting.cancel();
-            if let StreamDeckInput::ButtonStateChange(report) = report {
-                buttons.update(&report, |_| {});
-                meeting.suppress(report.get(5).copied());
-            }
-            continue;
+        if stop.load(Ordering::Relaxed) {
+            break;
         }
-        let at = Instant::now();
-        let down = if let StreamDeckInput::ButtonStateChange(report) = report {
-            if buttons.update(&report, |app| apps.request(app)) {
-                teams.press(frame.teams);
-            }
-            report.get(5).copied()
-        } else {
-            None
-        };
-        if let Some((target, long)) = meeting.update(down, &frame.target, at) {
+        let (mic, meeting) = reports.read(
+            report,
+            gap || stale || !fresh(frame.sampled, SystemTime::now()),
+            &frame.target,
+            Instant::now(),
+            |app| apps.request(app),
+        );
+        if mic {
+            teams.press(frame.teams);
+        }
+        if let Some((target, long)) = meeting {
             calendar.launch(target, long);
         }
     }
@@ -291,6 +330,36 @@ pub fn run(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn drain_queued_taps_and_held_keys_in_both_wake_orders() {
+        use StreamDeckInput::{ButtonStateChange, NoData};
+        for dashboard_first in [true, false] {
+            let mut reports = Reports::new();
+            let keys = |down| ButtonStateChange(vec![down, false, false, false, down, down]);
+            let mut launches = 0;
+            let mut read = |report, interrupted, target| {
+                reports.read(report, interrupted, &target, Instant::now(), |_| {
+                    launches += 1
+                })
+            };
+            let none = (false, None);
+            assert_eq!(read(NoData, false, 1), none);
+            // Either a stale frame or a USB gap with a fresh target.
+            if !dashboard_first {
+                assert_eq!(read(NoData, true, 1), none);
+            }
+            assert_eq!(read(keys(true), dashboard_first, 2), none);
+            assert_eq!(read(keys(false), false, 2), none);
+            assert_eq!(read(keys(true), false, 2), none);
+            assert_eq!(read(NoData, false, 2), none);
+            assert_eq!(read(keys(true), false, 2), none);
+            assert_eq!(read(keys(false), false, 2), none);
+            assert_eq!(read(keys(true), false, 3), (true, None));
+            assert_eq!(read(keys(false), false, 4), (false, Some((3, false))));
+            assert_eq!(launches, 1);
+        }
+    }
 
     #[test]
     fn wake_discards_old_frames_and_held_presses_until_release() {

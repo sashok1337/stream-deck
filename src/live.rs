@@ -19,6 +19,18 @@ use std::{
 };
 use sysinfo::System;
 
+// Keep the large CLI processes from overlapping on login, wake and resets.
+// Neither the display lock nor any cache lock is held while a CLI runs.
+#[derive(Default)]
+pub(crate) struct CliSlot(Mutex<()>);
+
+impl CliSlot {
+    pub fn run<T>(&self, stop: &AtomicBool, probe: impl FnOnce() -> T) -> Option<T> {
+        let _guard = self.0.lock().unwrap();
+        (!stop.load(Ordering::Relaxed)).then(probe)
+    }
+}
+
 fn dashboard(
     fonts: Fonts,
     latest: Latest,
@@ -54,11 +66,14 @@ fn dashboard(
         let marker = (local.date(), local.hour(), local.minute());
         if minute != Some(marker) {
             minute = Some(marker);
-            clock_face = Some(render::clock(&fonts, local));
+            clock_face = Some(Arc::new(render::clock(&fonts, local)));
         }
         let snapshot = *limits.lock().unwrap();
-        let teams = *controller.reading.lock().unwrap();
-        let call = matches!(teams.state, teams::State::Live | teams::State::Muted);
+        let teams = controller.current();
+        let call = matches!(
+            teams.reading.state,
+            teams::State::Live | teams::State::Muted
+        );
         let display = calendar.display(now, call);
         let keys = render::keys(
             &fonts,
@@ -66,10 +81,10 @@ fn dashboard(
             snapshot,
             now.timestamp(),
             &mut cache,
-            Some((teams.inputs, display.view)),
+            Some((teams.reading.inputs, display.view)),
         );
         let clock = if let Some(view) = &display.flash {
-            render::reminder(&fonts, view)
+            Arc::new(render::reminder(&fonts, view))
         } else {
             clock_face.as_ref().unwrap().clone()
         };
@@ -135,6 +150,7 @@ pub fn run() -> Result<()> {
     };
     let limits = Arc::new(Mutex::new(initial));
     let refresh_requested = AtomicBool::new(false);
+    let cli = CliSlot::default();
     let (controller, rx) = teams::Controller::new();
     let calendar = calendar::Monitor::new();
     let now = Local::now();
@@ -148,8 +164,8 @@ pub fn run() -> Result<()> {
             &mut render::KeyCache::default(),
             None,
         ),
-        clock: render::clock(&fonts, now.naive_local()),
-        teams: teams::Reading::default(),
+        clock: Arc::new(render::clock(&fonts, now.naive_local())),
+        teams: teams::Sample::default(),
         target: calendar::Target::default(),
         led: calendar::Led::default(),
         reminder: false,
@@ -185,10 +201,10 @@ pub fn run() -> Result<()> {
                 &calendar,
             )
         }));
-        let cache = s.spawn(supervised(&stop, || claude::monitor(&stop, &limits)));
+        let cache = s.spawn(supervised(&stop, || claude::monitor(&stop, &limits, &cli)));
         s.spawn(supervised(&stop, || teams::run(&controller, rx, &stop)));
         s.spawn(supervised(&stop, || {
-            codex::run(stop.clone(), limits.clone(), &refresh_requested)
+            codex::run(&stop, &limits, &refresh_requested, &cli)
         }));
         let forecast = cfg.enabled.then(|| {
             s.spawn(supervised(&stop, || {
@@ -222,6 +238,20 @@ pub fn run() -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn cli_slot_covers_the_probe_and_skips_waiters_on_shutdown() {
+        let slot = CliSlot::default();
+        let stop = AtomicBool::new(false);
+        assert_eq!(slot.run(&stop, || slot.0.try_lock().is_err()), Some(true));
+        let guard = slot.0.lock().unwrap();
+        thread::scope(|s| {
+            let queued = s.spawn(|| slot.run(&stop, || panic!("late launch")));
+            stop.store(true, Ordering::Relaxed);
+            drop(guard);
+            assert!(queued.join().unwrap().is_none());
+        });
+    }
 
     #[test]
     fn panicking_worker_stops_peers_before_scope_joins() {

@@ -24,6 +24,7 @@ fn cases(now: NaiveDateTime) -> [(&'static str, View); 20] {
             days: (local_start.date() - now.date()).num_days(),
             seconds: minutes * 60,
             duration: 1800,
+            progress: View::progress_px(-minutes * 60, 1800),
             call: false,
             upcoming: 900,
             imminent: 300,
@@ -109,11 +110,11 @@ pub(super) fn export(dir: &Path, fonts: &Fonts, now: NaiveDateTime, keys: &mut K
     lcd.save(dir.join("infobar.png"))?;
     enlarge(&lcd).save(dir.join("infobar-4x.png"))?;
     device::proof(&lcd, true)?.save(dir.join("infobar-jpeg.png"))?;
-    keys[5] = render::meeting(fonts, &reminder);
+    keys[5] = render::meeting(fonts, &reminder).into();
     let dashboard = super::composite(keys, &lcd, [0xf3, 0xc9, 0x69]);
     dashboard.save(dir.join("dashboard.png"))?;
     enlarge(&dashboard).save(dir.join("dashboard-4x.png"))?;
-    keys[5] = render::meeting(fonts, &cases[1].1);
+    keys[5] = render::meeting(fonts, &cases[1].1).into();
     Ok(())
 }
 
@@ -148,6 +149,9 @@ mod tests {
             assert!(!keys.contains(&pixels), "duplicate preview {name}");
             keys.push(pixels);
         }
+        let updating = render::meeting(&fonts, &View::Refreshing);
+        assert!(!keys.contains(&updating));
+        assert!(updating.pixels().any(|p| p[0] > 130));
         assert!(
             render::meeting(&fonts, &View::Disabled)
                 .as_raw()

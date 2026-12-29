@@ -15,6 +15,11 @@ use std::{
 
 const ROWS: u16 = 200;
 const COLS: u16 = 160;
+// A fixed screen does not bound the terminal parser's pending escape strings.
+const MAX_OUTPUT: usize = 1024 * 1024;
+const BATCH_BYTES: usize = 64 * 1024;
+const BATCH_TIME: Duration = Duration::from_millis(4);
+const PARTIAL_TIMEOUT: Duration = Duration::from_millis(800);
 
 pub fn cli() -> Option<PathBuf> {
     let executable = |path: &PathBuf| {
@@ -32,7 +37,7 @@ pub fn cli() -> Option<PathBuf> {
         .find(executable)
 }
 
-#[derive(Debug, Default)]
+#[derive(Debug, Default, Clone, Copy)]
 pub struct Probe {
     pub limits: Claude,
     pub retry_at: Option<i64>,
@@ -148,6 +153,26 @@ fn run(cmd: CommandBuilder, stop: &AtomicBool, timeout: Duration) -> Result<Prob
     result
 }
 
+// Drain immediately available PTY fragments before rebuilding the screen.
+// Bound both work and latency even when output never pauses.
+fn read_batch(reader: &mut impl Read, buffer: &mut [u8]) -> Result<(usize, bool)> {
+    let start = Instant::now();
+    let mut count = 0;
+    loop {
+        match reader.read(&mut buffer[count..]) {
+            Ok(0) => return Ok((count, true)),
+            Ok(n) => count += n,
+            Err(e) if e.kind() == ErrorKind::WouldBlock => break,
+            Err(e) if e.kind() == ErrorKind::Interrupted => {}
+            Err(_) => bail!("Claude PTY read failed"),
+        }
+        if count == buffer.len() || start.elapsed() >= BATCH_TIME {
+            break;
+        }
+    }
+    Ok((count, false))
+}
+
 fn exchange(
     mut reader: impl Read,
     mut writer: impl Write,
@@ -158,9 +183,10 @@ fn exchange(
     let deadline = Instant::now() + timeout;
     let mut typed = false;
     let mut submitted = false;
-    let mut partial = None;
-    let mut received = Utc::now();
-    let mut buffer = [0; 16384];
+    let mut panel = Panel::default();
+    let mut partial: Option<(Instant, Probe)> = None;
+    let mut remaining = MAX_OUTPUT;
+    let mut buffer = [0; BATCH_BYTES];
     loop {
         ensure!(!stop.load(Ordering::Relaxed), "Claude probe cancelled");
         if Instant::now() >= deadline {
@@ -179,37 +205,36 @@ fn exchange(
             }
             bail!("Claude /usage timed out");
         }
-        let eof = match reader.read(&mut buffer) {
-            Ok(0) => true,
-            Ok(n) => {
-                received = Utc::now();
-                parser.process(&buffer[..n]);
-                false
+        let received = Utc::now();
+        let size = BATCH_BYTES.min(remaining + 1);
+        let (count, eof) = read_batch(&mut reader, &mut buffer[..size])?;
+        ensure!(count <= remaining, "Claude PTY output too large");
+        remaining -= count;
+        if count == 0 {
+            if let Some((since, probe)) = partial
+                && (eof || since.elapsed() >= PARTIAL_TIMEOUT)
+            {
+                return Ok(probe);
             }
-            Err(e) if e.kind() == ErrorKind::WouldBlock => {
-                thread::sleep(Duration::from_millis(40));
-                if partial.is_none() {
-                    continue;
-                }
-                false
-            }
-            Err(_) => bail!("Claude PTY read failed"),
-        };
+            ensure!(!eof, "Claude exited before reporting limits");
+            thread::sleep(Duration::from_millis(40));
+            continue;
+        }
+        parser.process(&buffer[..count]);
         let screen = parser.screen().contents().to_lowercase();
         check_errors(&screen)?;
         if submitted {
-            // A partial screen can straddle a minute while waiting for the
-            // second row. Interpret it at receipt, not at each idle tick.
-            let probe = parse_panel(&screen, received);
+            let probe = panel.observe(&screen, received);
             let limits = probe.limits;
             if limits != Claude::default() || probe.retry_at.is_some() {
-                let since = partial.get_or_insert_with(Instant::now);
+                let since = partial.map_or_else(Instant::now, |(since, _)| since);
                 if eof
                     || (limits.five_hour.is_some() && limits.seven_day.is_some())
-                    || since.elapsed() > Duration::from_millis(800)
+                    || since.elapsed() >= PARTIAL_TIMEOUT
                 {
                     return Ok(probe);
                 }
+                partial = Some((since, probe));
             } else {
                 partial = None;
             }
@@ -231,13 +256,18 @@ fn usage_selected(screen: &str) -> bool {
     let mut menu = false;
     for line in screen.lines() {
         let line = line.trim_matches([' ', '│', '┃', '|']);
+        let marked = line.starts_with(['❯', '›']);
         let command = line.trim_start_matches(['❯', '›']).trim_start();
-        if command == "/usage" && line.starts_with(['❯', '›']) {
+        if command == "/usage" && marked {
             echo = true;
         } else if let Some(description) = command.strip_prefix("/usage ") {
             menu = ["plan", "limit", "session", "show", "cost"]
                 .iter()
                 .any(|keyword| description.contains(keyword));
+        } else if marked && command.starts_with('/') {
+            // Some versions style the selected suggestion without a marker.
+            // Never rely on that layout when another command is highlighted.
+            return false;
         }
     }
     echo && menu
@@ -310,6 +340,24 @@ fn percentage(line: &str) -> Option<(f64, bool)> {
         "used" => Some((n, true)),
         "left" | "remaining" => Some((100. - n, false)),
         _ => None,
+    }
+}
+
+#[derive(Default)]
+struct Panel {
+    observed: Option<DateTime<Utc>>,
+}
+
+impl Panel {
+    fn observe(&mut self, screen: &str, received: DateTime<Utc>) -> Probe {
+        // A probe submits /usage exactly once. Keep its first observation
+        // time across cursor movement and partial redraws. Otherwise the same
+        // ambiguous weekday can roll forward a week at the minute boundary.
+        let probe = parse_panel(screen, self.observed.unwrap_or(received));
+        if probe.limits != Claude::default() || probe.retry_at.is_some() {
+            self.observed.get_or_insert(received);
+        }
+        probe
     }
 }
 
@@ -462,6 +510,34 @@ mod tests {
         assert!(dated.retry_at.is_none());
     }
 
+    #[test]
+    fn redraw_cannot_roll_an_ambiguous_reset_into_next_week() {
+        let start = at(1, 1, 18, 2) + chrono::Duration::milliseconds(59_900);
+        let later = start + chrono::Duration::milliseconds(200);
+        let mut panel = Panel::default();
+        let mut parser = vt100::Parser::new(ROWS, COLS, 0);
+        parser.process(b"current week\r\n93% used\r\nresets friday 18:02");
+        let first = panel.observe(&parser.screen().contents(), start);
+        assert_eq!(first.retry_at, Some(at(1, 1, 18, 3).timestamp()));
+        for update in [
+            &b"\x1b[?25l"[..],
+            b"\r\ncurrent session\r\n16% used\r\nresets 19:00",
+        ] {
+            parser.process(update);
+            let probe = panel.observe(&parser.screen().contents(), later);
+            assert_eq!(probe.retry_at, first.retry_at);
+            assert!(probe.limits.seven_day.is_none());
+        }
+        let screen = parser.screen().contents();
+        assert_eq!(
+            panel.observe(&screen, later).limits.five_hour.unwrap().used,
+            16.
+        );
+        let fresh = Panel::default().observe(&screen.replace("93%", "1%"), later);
+        assert_eq!(fresh.limits.seven_day.unwrap().used, 1.);
+        assert!(fresh.retry_at.is_none());
+    }
+
     fn at(month: u32, day: u32, hour: u32, min: u32) -> DateTime<Utc> {
         Utc.with_ymd_and_hms(
             if month == 12 { 2026 } else { 2027 },
@@ -571,15 +647,51 @@ mod tests {
     #[test]
     fn enter_requires_command_echo_and_exact_suggestion() {
         assert!(usage_selected("❯ /usage\n│ ❯ /usage    show plan limits │"));
+        assert!(usage_selected("❯ /usage\n /usage show plan limits"));
         for invalid in [
             "❯ /usage",
             "❯ /usage show plan limits",
             "❯ /usage\n /usage-credits show plan limits",
             "❯ try /usage\n /usage show plan limits",
             "❯ /usage plus a prompt\n /usage show plan limits",
+            "❯ /usage\n❯ /usage-credits show credits\n  /usage show plan limits",
+            "❯ /usage\n /usage show plan limits\n│ › /other show cost │",
+            "❯ /usage\n❯ /usage show plan limits\n❯ /other",
         ] {
             assert!(!usage_selected(invalid));
         }
+    }
+
+    #[test]
+    fn read_batch_collects_fragments_without_exceeding_buffer() {
+        let mut reader = b"abc".as_slice().chain(b"defgh".as_slice());
+        let mut buffer = [0; 6];
+        assert_eq!(read_batch(&mut reader, &mut buffer).unwrap(), (6, false));
+        assert_eq!(&buffer, b"abcdef");
+        assert_eq!(read_batch(&mut reader, &mut buffer).unwrap(), (2, true));
+        assert_eq!(&buffer[..2], b"gh");
+    }
+
+    #[test]
+    fn oversized_osc_stops_at_one_byte_over_budget() {
+        // Generate the review's unterminated OSC lazily. Neither the fixture
+        // nor the parser should need to hold its entire payload in memory.
+        const SIZE: u64 = 16 * 1024 * 1024;
+        let mut bytes = b"\x1b]0;"
+            .as_slice()
+            .chain(std::io::repeat(b'a'))
+            .take(SIZE);
+        let mut sent = Vec::new();
+        let error = exchange(
+            &mut bytes,
+            &mut sent,
+            &AtomicBool::new(false),
+            Duration::from_secs(20),
+        )
+        .unwrap_err();
+        assert_eq!(error.to_string(), "Claude PTY output too large");
+        assert_eq!(SIZE - bytes.limit(), MAX_OUTPUT as u64 + 1);
+        assert!(sent.is_empty());
     }
 
     #[test]

@@ -195,31 +195,33 @@ fn parse(token: &str) -> Option<JoinLink> {
     Some(JoinLink { provider, url })
 }
 
+pub(super) fn delimiter(c: char) -> bool {
+    c.is_whitespace() || "<>\"'‘’“”".contains(c)
+}
+
 pub fn extract(text: &str) -> Option<JoinLink> {
     let decoded = html_escape::decode_html_entities(text);
-    decoded
-        .split(|c: char| c.is_whitespace() || "<>\"'‘’“”".contains(c))
-        .find_map(|part| {
-            // Calendar clients sometimes leave [title](destination) Markdown.
-            let part = part
-                .split_once("](")
-                .filter(|(label, _)| !label.contains("://"))
-                .map_or(part, |(_, url)| url);
-            let part = part.trim_start_matches(['(', '[', '{']);
-            let part = if part
-                .get(..5)
-                .is_some_and(|p| p.eq_ignore_ascii_case("href="))
-            {
-                &part[5..]
-            } else {
-                part
-            };
-            let candidate = part.trim_end_matches(['.', ',', ';', ':', '!', ')', ']', '}', '…']);
-            if candidate.len() > 16_384 || !candidate.starts_with(['h', 'H', '%']) {
-                return None;
-            }
-            parse(candidate)
-        })
+    decoded.split(delimiter).find_map(|part| {
+        // Calendar clients sometimes leave [title](destination) Markdown.
+        let part = part
+            .split_once("](")
+            .filter(|(label, _)| !label.contains("://"))
+            .map_or(part, |(_, url)| url);
+        let part = part.trim_start_matches(['(', '[', '{']);
+        let part = if part
+            .get(..5)
+            .is_some_and(|p| p.eq_ignore_ascii_case("href="))
+        {
+            &part[5..]
+        } else {
+            part
+        };
+        let candidate = part.trim_end_matches(['.', ',', ';', ':', '!', ')', ']', '}', '…']);
+        if candidate.len() > 16_384 || !candidate.starts_with(['h', 'H', '%']) {
+            return None;
+        }
+        parse(candidate)
+    })
 }
 
 const CALENDAR: &str = "com.apple.iCal";

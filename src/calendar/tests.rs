@@ -124,11 +124,11 @@ fn dedup_uses_occurrences_and_prefers_priority_copy() {
     assert_eq!(a.meetings.len(), 3);
     assert_eq!(a.meetings[0].id, "series");
     assert_eq!(
-        a.select(NOW + 86400, 300).unwrap().start,
+        a.selection(NOW + 86400, &cfg).0.unwrap().start,
         NOW + 86400 + 3600
     );
     assert_eq!(
-        a.select(NOW + 172800, 300).unwrap().start,
+        a.selection(NOW + 172800, &cfg).0.unwrap().start,
         NOW + 172800 + 600
     );
 }
@@ -145,7 +145,7 @@ fn overlap_and_handoff_are_deterministic_at_boundaries() {
         ],
         &cfg,
     );
-    let selected = |t| a.select(NOW + t, 300).map(|m| m.id.as_str());
+    let selected = |t| a.selection(NOW + t, &cfg).0.map(|m| m.id.as_str());
     assert_eq!(selected(0), Some("high"));
     assert_eq!(selected(1299), Some("high"));
     assert_eq!(selected(1300), Some("next"));
@@ -269,22 +269,129 @@ fn denied_store_cannot_expose_an_event_or_change_other_keys() {
             to: i64,
             cfg: &Config,
         ) -> Result<(Vec<Calendar>, Agenda), Access> {
-            assert_eq!((from, to), (NOW, NOW + 7 * 86400));
+            assert_eq!((from, to), (NOW, NOW + cfg.fetch_seconds()));
             assert!(cfg.ids.is_empty());
             Err(Access::Denied)
         }
     }
     let cfg = config(&[]);
     let result = worker::query(&Denied, &cfg, NOW).map(|(_, a)| Arc::new(a));
-    let monitor = Monitor {
-        cfg: Some(cfg),
-        history: Mutex::default(),
-        agenda: Mutex::new(result),
-    };
+    let monitor = Monitor::with_config(Some(cfg));
+    monitor.publish_for_test(result, NOW);
     let display = monitor.display(Local.timestamp_opt(NOW, 0).unwrap(), true);
     assert!(matches!(display.view, View::NoAccess));
     assert!(display.target.meeting.is_none() && display.target.enabled);
     assert!(display.flash.is_none() && display.led == Led::Default);
+}
+
+#[test]
+fn explicit_calendar_ids_override_name_heuristics_only() {
+    let mut calendar = Calendar {
+        id: "work".into(),
+        name: "Work Holidays & Meetings".into(),
+        account: "Exchange".into(),
+        excluded: false,
+    };
+    let selected = config(&[("IDS", "work")]);
+    assert!(!calendar.selected(&config(&[])));
+    assert!(!calendar.selected(&config(&[("IDS", "other")])));
+    assert!(calendar.selected(&selected));
+    calendar.excluded = true;
+    assert!(!calendar.selected(&selected));
+}
+
+#[test]
+fn prefetch_does_not_display_early_or_miss_a_full_day_reminder() {
+    struct Fake;
+    impl worker::Source for Fake {
+        fn fetch(
+            &self,
+            from: i64,
+            to: i64,
+            cfg: &Config,
+        ) -> Result<(Vec<Calendar>, Agenda), Access> {
+            let calendars = vec![Calendar {
+                id: "work".into(),
+                name: "Work".into(),
+                account: "Local".into(),
+                excluded: false,
+            }];
+            let mut projection = Projection::new(&calendars, cfg, from, to);
+            projection.push(
+                event("tomorrow", "work", 86_400),
+                || links::extract(MEET),
+                String::new,
+            );
+            let agenda = projection.finish();
+            Ok((calendars, agenda))
+        }
+    }
+    let cfg = config(&[("LOOKAHEAD_DAYS", "1"), ("REMINDER_MINUTES", "1440")]);
+    let previous_poll = NOW - cfg.interval - 2 * worker::FETCH_GRACE;
+    let (_, a) = worker::query(&Fake, &cfg, previous_poll).unwrap();
+    assert_eq!(a.meetings.len(), 1);
+    let (shown, next) = a.selection(NOW - 1, &cfg);
+    assert!(shown.is_none() && next.is_none());
+    let monitor = Monitor::with_config(Some(cfg));
+    monitor.publish_for_test(Ok(Arc::new(a)), NOW);
+    let display = monitor.display(Local.timestamp_opt(NOW, 0).unwrap(), false);
+    assert!(matches!(
+        display.flash,
+        Some(View::Meeting {
+            seconds: 86_400,
+            ..
+        })
+    ));
+    assert!(matches!(
+        display.view,
+        View::Meeting {
+            seconds: 86_400,
+            ..
+        }
+    ));
+}
+
+#[test]
+fn short_meeting_progress_uses_elapsed_time_and_caches_whole_pixels() {
+    let cfg = config(&[]);
+    let view = |duration, elapsed| {
+        let mut row = event("short", "work", 0);
+        row.end = NOW + duration;
+        let a = collect(vec![(row, MEET)], &cfg);
+        a.meetings[0].view(&Local.timestamp_opt(NOW + elapsed, 0).unwrap(), &cfg, false)
+    };
+    for (duration, elapsed, pixels) in [
+        (60, 0, 0),
+        (60, 1, 1),
+        (60, 30, 42),
+        (60, 59, 83),
+        (120, 61, 43),
+    ] {
+        let View::Meeting { progress, .. } = view(duration, elapsed) else {
+            panic!()
+        };
+        assert_eq!(progress, pixels);
+    }
+    assert!(view(3600, 1) == view(3600, 2));
+    assert!(view(3600, 21) != view(3600, 22));
+}
+
+#[test]
+fn dense_agenda_respects_calendar_priority_within_equal_start_groups() {
+    let cfg = config(&[("PRIORITY", "home,work"), ("REQUIRE_MEETING_LINK", "false")]);
+    let mut rows: Vec<_> = (1..=10_000)
+        .rev()
+        .map(|n| (event(&n.to_string(), "work", n * 60), MEET))
+        .collect();
+    rows.push((event("preferred", "home", 5000 * 60), ""));
+    let a = collect(rows, &cfg);
+    assert_eq!(a.meetings.len(), 10_001);
+    let (shown, next) = a.selection(NOW + 4999 * 60, &cfg);
+    assert_eq!(shown.unwrap().id, "preferred");
+    assert_eq!(next.unwrap().id, "preferred");
+    let (shown, next) = a.selection(NOW + 10_000 * 60, &cfg);
+    assert_eq!(shown.unwrap().id, "10000");
+    assert!(next.is_none());
 }
 
 #[test]

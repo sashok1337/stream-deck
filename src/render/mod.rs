@@ -8,6 +8,7 @@ mod text;
 use crate::model::{History, Limits, Metrics, SAMPLES, Window, countdown};
 use chrono::NaiveDateTime;
 use image::{Rgb, RgbImage};
+use std::sync::{Arc, LazyLock};
 pub use text::Fonts;
 use text::label;
 
@@ -16,7 +17,8 @@ const WHITE: Color = [255; 3];
 const BLACK: Color = [0; 3];
 pub const ORANGE: Color = [0xee, 0x44, 0x23];
 const HIGH_USAGE: f64 = 90.;
-pub type Keys = [RgbImage; 8];
+pub type Keys = [Arc<RgbImage>; 8];
+static BLANK: LazyLock<Arc<RgbImage>> = LazyLock::new(|| Arc::new(key(BLACK)));
 
 fn blend(px: &mut Rgb<u8>, color: Color, alpha: f32) {
     for (v, c) in px.0.iter_mut().zip(color) {
@@ -202,19 +204,19 @@ fn weekly_only(fonts: &Fonts, limits: Limits, now: i64) -> RgbImage {
 #[derive(Default)]
 pub struct KeyCache {
     codex: CodexKey,
-    claude: Option<([Bar; 2], RgbImage)>,
-    mic: Option<(crate::audio::State, RgbImage)>,
-    meeting: Option<(crate::calendar::View, RgbImage)>,
+    claude: Option<([Bar; 2], Arc<RgbImage>)>,
+    mic: Option<(crate::audio::State, Arc<RgbImage>)>,
+    meeting: Option<(crate::calendar::View, Arc<RgbImage>)>,
 }
 
 fn cached<T: PartialEq>(
-    slot: &mut Option<(T, RgbImage)>,
+    slot: &mut Option<(T, Arc<RgbImage>)>,
     state: T,
     draw: impl FnOnce(&T) -> RgbImage,
-) -> &RgbImage {
+) -> &Arc<RgbImage> {
     if slot.as_ref().is_none_or(|(last, _)| *last != state) {
         let pixels = draw(&state);
-        *slot = Some((state, pixels));
+        *slot = Some((state, Arc::new(pixels)));
     }
     &slot.as_ref().unwrap().1
 }
@@ -238,11 +240,11 @@ pub fn keys(
             cached(&mut cache.mic, inputs, |s| microphone(fonts, *s)).clone(),
             cached(&mut cache.meeting, view, |v| meeting(fonts, v)).clone(),
         ),
-        None => (key(BLACK), key(BLACK)),
+        None => (BLANK.clone(), BLANK.clone()),
     };
     [
-        meter(fonts, "CPU", &cpu, &metrics.cpu, 22),
-        meter(fonts, &ram, &used, &metrics.ram, 17),
+        meter(fonts, "CPU", &cpu, &metrics.cpu, 22).into(),
+        meter(fonts, &ram, &used, &metrics.ram, 17).into(),
         cached(&mut cache.claude, claude_bars(limits, now), |bars| {
             claude(fonts, bars)
         })
@@ -250,8 +252,8 @@ pub fn keys(
         cache.codex.image(fonts, limits, now).clone(),
         mic,
         event,
-        key(BLACK),
-        key(BLACK),
+        BLANK.clone(),
+        BLANK.clone(),
     ]
 }
 
@@ -347,12 +349,15 @@ mod tests {
         let (same, bars2, mic2) = draw(data, 1001, State::Live);
         assert_eq!((bars, mic), (bars2, mic2));
         assert_eq!(initial, same);
+        for i in 2..8 {
+            assert!(Arc::ptr_eq(&initial[i], &same[i]));
+        }
         let (minute, _, _) = draw(data, 1041, State::Muted);
         assert_ne!(minute[2], initial[2]);
         assert_ne!(minute[4], initial[4]);
         for now in [1900, 1901, 2000] {
             let (pixels, _, _) = draw(data, now, State::Muted);
-            assert_eq!(pixels[2], claude(&FONTS, &claude_bars(data, now)));
+            assert_eq!(*pixels[2], claude(&FONTS, &claude_bars(data, now)));
         }
     }
 

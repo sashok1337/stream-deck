@@ -12,12 +12,12 @@ use image::{
 };
 use std::path::Path;
 
-fn composite(keys: &[RgbImage], lcd: &RgbImage, right: [u8; 3]) -> RgbImage {
+fn composite(keys: &render::Keys, lcd: &RgbImage, right: [u8; 3]) -> RgbImage {
     let mut img = RgbImage::from_pixel(434, 282, Rgb([38; 3]));
     for (i, key) in keys.iter().enumerate() {
         imageops::replace(
             &mut img,
-            key,
+            key.as_ref(),
             10 + 106 * (i % 4) as i64,
             10 + 106 * (i / 4) as i64,
         );
@@ -87,7 +87,7 @@ pub fn export() -> Result<()> {
         &mut render::KeyCache::default(),
         None,
     );
-    keys[4] = render::microphone(&fonts, Inputs::Muted);
+    keys[4] = render::microphone(&fonts, Inputs::Muted).into();
     calendar::export(&output.join("calendar"), &fonts, time, &mut keys)?;
     let clock = render::clock(&fonts, time);
     for (i, key) in keys.iter().enumerate() {
@@ -104,7 +104,7 @@ pub fn export() -> Result<()> {
     )
     .save(output.join("composite-4x.png"))?;
     for key in &mut keys {
-        *key = device::proof(key, false)?;
+        *key = device::proof(key, false)?.into();
     }
     composite(&keys, &device::proof(&clock, true)?, ORANGE).save(output.join("jpeg-proof.png"))?;
     // Inspect the longest labels and distinguish a missing observation from 0%.
@@ -138,8 +138,8 @@ pub fn export() -> Result<()> {
         &mut render::KeyCache::default(),
         None,
     );
-    keys[4] = render::microphone(&fonts, Inputs::Mixed);
-    keys[5] = render::meeting(&fonts, &crate::calendar::View::NoAccess);
+    keys[4] = render::microphone(&fonts, Inputs::Mixed).into();
+    keys[5] = render::meeting(&fonts, &crate::calendar::View::NoAccess).into();
     composite(&keys, &render::clock(&fonts, midnight), ORANGE)
         .save(output.join("edge-cases.png"))?;
     let mut strip = RgbImage::from_pixel(520, 112, Rgb([38; 3]));
@@ -201,7 +201,7 @@ fn codex_scenarios(dir: &Path, fonts: &Fonts, now: i64) -> Result<()> {
         );
         let proof = device::proof(pixels, false)?;
         let (x, y) = (8 + (index % 3) as i64 * 104, 8 + (index / 3) as i64 * 104);
-        imageops::replace(&mut sheet, pixels, x, y);
+        imageops::replace(&mut sheet, pixels.as_ref(), x, y);
         imageops::replace(&mut jpeg, &proof, x, y);
         pixels.save(dir.join(format!("{name}.png")))?;
         enlarge(pixels).save(dir.join(format!("{name}-4x.png")))?;
@@ -234,7 +234,7 @@ mod tests {
         let lcd = render::clock(&fonts, time);
         assert!(keys.iter().all(|k| k.dimensions() == (96, 96)));
         assert!(keys[4..].iter().all(|k| k.as_raw().iter().all(|v| *v == 0)));
-        for img in keys.iter().chain([&lcd]) {
+        for img in keys.iter().map(AsRef::as_ref).chain([&lcd]) {
             let proof = device::proof(img, img.width() == 248).unwrap();
             assert_eq!(img.dimensions(), proof.dimensions());
             let diff: usize = img

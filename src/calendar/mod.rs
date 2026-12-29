@@ -58,6 +58,7 @@ pub enum Provider {
 #[derive(Clone, PartialEq, Eq)]
 pub enum View {
     Disabled,
+    Refreshing,
     NoAccess,
     Empty,
     Meeting {
@@ -67,6 +68,7 @@ pub enum View {
         days: i64,
         seconds: i64,
         duration: i64,
+        progress: u32,
         call: bool,
         upcoming: i64,
         imminent: i64,
@@ -76,12 +78,53 @@ pub enum View {
 pub struct Monitor {
     cfg: Option<Config>,
     history: Mutex<History>,
-    agenda: Mutex<Result<Arc<Agenda>, Access>>,
+    agenda: Mutex<Snapshot>,
+    woke: Arc<AtomicBool>,
+}
+
+// The display, key handler and refresh supervisor can resume in any order.
+// The first observer of a wake invalidates both painted and in-flight data.
+#[derive(Default)]
+struct Snapshot {
+    epoch: u64,
+    last: Option<i64>,
+    expires: i64,
+    data: Option<Result<Arc<Agenda>, Access>>,
+}
+
+impl Snapshot {
+    fn observe(&mut self, now: i64, woke: bool) {
+        // A renderer can have sampled just before a second boundary.
+        if woke
+            || self
+                .last
+                .is_some_and(|last| !(-1..=2).contains(&(now - last)))
+        {
+            self.invalidate();
+        }
+        self.last = Some(now);
+        if now >= self.expires {
+            self.data = None;
+        }
+    }
+
+    fn invalidate(&mut self) {
+        self.epoch = self.epoch.wrapping_add(1);
+        self.data = None;
+    }
+
+    fn publish(&mut self, epoch: u64, data: Result<Arc<Agenda>, Access>, expires: i64) {
+        if self.epoch == epoch {
+            self.data = Some(data);
+            self.expires = expires;
+        }
+    }
 }
 
 #[derive(Clone, Default)]
 pub struct Target {
     enabled: bool,
+    epoch: u64,
     meeting: Option<Arc<Meeting>>,
 }
 
@@ -97,11 +140,29 @@ impl Monitor {
         let cfg = Config::load()
             .map_err(|e| eprintln!("Calendar configuration error: {e}"))
             .ok();
+        Self::with_config(cfg)
+    }
+
+    fn with_config(cfg: Option<Config>) -> Self {
         Self {
             cfg,
-            agenda: Mutex::new(Err(Access::Unknown)),
+            agenda: Mutex::default(),
             history: Mutex::default(),
+            woke: Arc::default(),
         }
+    }
+
+    fn snapshot(&self, stamp: i64) -> std::sync::MutexGuard<'_, Snapshot> {
+        let mut snapshot = self.agenda.lock().unwrap();
+        snapshot.observe(stamp, self.woke.swap(false, Ordering::AcqRel));
+        snapshot
+    }
+
+    #[cfg(test)]
+    fn publish_for_test(&self, result: Result<Arc<Agenda>, Access>, stamp: i64) {
+        let mut snapshot = self.snapshot(stamp);
+        let epoch = snapshot.epoch;
+        snapshot.publish(epoch, result, stamp + 65);
     }
 
     pub fn display(&self, now: DateTime<Local>, in_call: bool) -> Display {
@@ -117,18 +178,28 @@ impl Monitor {
             return display;
         }
         display.target.enabled = true;
-        let Ok(agenda) = self.agenda.lock().unwrap().clone() else {
-            return display;
-        };
         let stamp = now.timestamp();
-        if let Some(selected) = agenda.select(stamp, cfg.imminent) {
+        let agenda = {
+            let snapshot = self.snapshot(stamp);
+            display.target.epoch = snapshot.epoch;
+            match snapshot.data.as_ref() {
+                Some(Ok(agenda)) => Arc::clone(agenda),
+                Some(Err(_)) => return display,
+                None => {
+                    display.view = View::Refreshing;
+                    return display;
+                }
+            }
+        };
+        let (selected, next) = agenda.selection(stamp, cfg);
+        if let Some(selected) = selected {
             display.target.meeting = Some(selected.clone());
             display.view = selected.view(&now, cfg, in_call);
             let seconds = selected.start - stamp;
             display.led = Led::at(seconds, cfg);
             // The right LED can warn of the next appointment while the key
             // still offers a late join for the meeting in progress.
-            if let Some(next) = agenda.next(stamp) {
+            if let Some(next) = next {
                 if display.led == Led::Default {
                     display.led = Led::at(next.start - stamp, cfg);
                 }
@@ -153,10 +224,26 @@ impl Monitor {
         display
     }
 
+    fn current(&self, target: &Target, stamp: i64) -> bool {
+        let Some(m) = &target.meeting else {
+            return true;
+        };
+        let snapshot = self.snapshot(stamp);
+        target.epoch == snapshot.epoch
+            && stamp < m.end
+            && matches!(&snapshot.data, Some(Ok(agenda)) if agenda.meetings.iter().any(|entry| {
+                Arc::ptr_eq(entry, m) || (entry.id == m.id && entry.start == m.start
+                    && entry.end == m.end && entry.link == m.link)
+            }))
+    }
+
     pub fn launch(&self, target: Target, long: bool) {
         let Some(cfg) = self.cfg.as_ref().filter(|_| target.enabled) else {
             return;
         };
+        if !self.current(&target, Local::now().timestamp()) {
+            return;
+        }
         let native = match target.meeting.as_deref().map(Meeting::provider) {
             Some(Provider::Teams) => cfg.native_teams,
             Some(Provider::Zoom) => cfg.native_zoom,

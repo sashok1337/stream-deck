@@ -106,11 +106,8 @@ fn remaining(seconds: i64) -> String {
     }
 }
 
-fn progress(img: &mut RgbImage, elapsed: i64, total: i64, color: Color) {
-    let fill = (84. * elapsed as f64 / total.max(1) as f64)
-        .round()
-        .clamp(0., 84.) as u32;
-    for x in 0..84 {
+fn progress(img: &mut RgbImage, fill: u32, color: Color) {
+    for x in 0..View::PROGRESS_WIDTH {
         for y in 90..92 {
             img.put_pixel(6 + x, y, Rgb(if x < fill { color } else { [61; 3] }));
         }
@@ -126,6 +123,7 @@ pub fn meeting(fonts: &Fonts, view: &View) -> RgbImage {
         days,
         seconds,
         duration,
+        progress: fill,
         call,
         upcoming,
         imminent,
@@ -136,7 +134,11 @@ pub fn meeting(fonts: &Fonts, view: &View) -> RgbImage {
         }
         let denied = matches!(view, View::NoAccess);
         icons::empty(&mut img, denied);
-        let text = if denied { "No access" } else { "No meetings" };
+        let text = match view {
+            View::NoAccess => "No access",
+            View::Refreshing => "Updating",
+            _ => "No meetings",
+        };
         label(
             &mut img,
             &fonts.bold,
@@ -193,7 +195,7 @@ pub fn meeting(fonts: &Fonts, view: &View) -> RgbImage {
             [193; 3],
             false,
         );
-        progress(&mut img, -seconds, duration, GREEN);
+        progress(&mut img, fill, GREEN);
     } else if seconds < imminent {
         label(
             &mut img,
@@ -206,7 +208,11 @@ pub fn meeting(fonts: &Fonts, view: &View) -> RgbImage {
         label(&mut img, &fonts.bold, join, [5, 81, 86, 9], WHITE, false);
     } else if seconds <= upcoming {
         large(&mut img, &mmss(seconds), YELLOW, 20);
-        progress(&mut img, upcoming - seconds, upcoming, YELLOW);
+        progress(
+            &mut img,
+            View::progress_px(upcoming - seconds, upcoming),
+            YELLOW,
+        );
     } else if days > 0 && seconds > 3600 {
         let day = if days == 1 {
             "Tomorrow".into()

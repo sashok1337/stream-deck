@@ -1,4 +1,4 @@
-use crate::model::{Limits, Window};
+use crate::model::{Limits, Period, Window};
 use anyhow::{Result, bail, ensure};
 use chrono::Utc;
 use serde_json::{Value, json};
@@ -12,7 +12,7 @@ use std::{
     path::PathBuf,
     process::{Child, Command, Stdio},
     sync::{
-        Arc, Mutex,
+        Mutex,
         atomic::{AtomicBool, Ordering},
     },
     thread,
@@ -61,6 +61,7 @@ fn weekly(result: &Value, observed_ms: i64) -> Option<Window> {
             w["resetsAt"].as_i64()?,
             observed_ms,
         )
+        .filter(|w| Period::Week.accepts(w))
     })
 }
 
@@ -104,7 +105,7 @@ fn exchange(
             Err(e) => return Err(e.into()),
             Ok(_) => {}
         }
-        let message: Value = serde_json::from_slice(&line)?;
+        let mut message: Value = serde_json::from_slice(&line)?;
         line.clear();
         if message.get("method").is_some() || message["id"] != expected {
             continue;
@@ -114,7 +115,7 @@ fn exchange(
             "Codex request failed"
         );
         if expected == 2 {
-            return Ok(message["result"].clone());
+            return Ok(message["result"].take());
         }
         writeln!(input, "{}", json!({"method":"initialized","params":{}}))?;
         writeln!(
@@ -182,17 +183,24 @@ impl Schedule {
     }
 }
 
-pub fn run(stop: Arc<AtomicBool>, limits: Arc<Mutex<Limits>>, refresh_requested: &AtomicBool) {
+pub fn run(
+    stop: &AtomicBool,
+    limits: &Mutex<Limits>,
+    refresh_requested: &AtomicBool,
+    slot: &crate::live::CliSlot,
+) {
     let mut retry = INITIAL_RETRY;
     let mut warned = false;
     let mut connected = false;
     while !stop.load(Ordering::Relaxed) {
         let response = cli().and_then(|path| {
-            query(
-                Command::new(path).args(["app-server", "--listen", "stdio://"]),
-                &stop,
-                TIMEOUT,
-            )
+            slot.run(stop, || {
+                query(
+                    Command::new(path).args(["app-server", "--listen", "stdio://"]),
+                    stop,
+                    TIMEOUT,
+                )
+            })?
             .ok()
         });
         if stop.load(Ordering::Relaxed) {
@@ -328,6 +336,10 @@ mod tests {
         result["rateLimits"]["secondary"]["usedPercent"] = json!(100);
         result["rateLimits"]["secondary"]["resetsAt"] = Value::Null;
         assert!(weekly(&result, OBS).is_none());
+        result["rateLimits"]["secondary"]["resetsAt"] = json!(OBS / 1000 + 7 * 86400 + 60);
+        assert!(weekly(&result, OBS).is_some());
+        result["rateLimits"]["secondary"]["resetsAt"] = json!(OBS / 1000 + 7 * 86400 + 61);
+        assert!(weekly(&result, OBS).is_none());
     }
 
     #[test]
@@ -336,7 +348,7 @@ mod tests {
 {"id":1,"result":{}}
 {"id":10,"result":{}}
 {"method":"account/rateLimits/updated","params":{}}
-{"id":2,"result":{"rateLimits":{}}}
+{"id":2,"result":{"rateLimits":{"secondary":{"usedPercent":38}}}}
 "#;
         let mut sent = Vec::new();
         let reply = exchange(
@@ -346,7 +358,10 @@ mod tests {
             TIMEOUT,
         )
         .unwrap();
-        assert_eq!(reply, json!({"rateLimits":{}}));
+        assert_eq!(
+            reply,
+            json!({"rateLimits":{"secondary":{"usedPercent":38}}})
+        );
         let sent: Vec<Value> = sent
             .as_slice()
             .lines()

@@ -5,6 +5,7 @@ use super::{
 };
 use crate::{forecast::Display, model::Limits};
 use image::{Rgb, RgbImage};
+use std::sync::Arc;
 
 const DIM: [u8; 3] = [0x66; 3];
 
@@ -34,19 +35,16 @@ impl Visible {
 }
 
 #[derive(Default)]
-pub struct CodexKey(Option<(Visible, RgbImage)>);
+pub struct CodexKey(Option<(Visible, Arc<RgbImage>)>);
 impl CodexKey {
-    pub fn image(&mut self, fonts: &Fonts, data: Limits, now: i64) -> &RgbImage {
-        let visible = Visible::at(data, now);
-        if self.0.as_ref().is_none_or(|(last, _)| *last != visible) {
-            let pixels = if visible.forecast == Display::Disabled {
+    pub fn image(&mut self, fonts: &Fonts, data: Limits, now: i64) -> &Arc<RgbImage> {
+        super::cached(&mut self.0, Visible::at(data, now), |visible| {
+            if visible.forecast == Display::Disabled {
                 weekly_only(fonts, data, now)
             } else {
                 render(fonts, &Bar::at(data.codex, now), visible.forecast)
-            };
-            self.0 = Some((visible, pixels));
-        }
-        &self.0.as_ref().unwrap().1
+            }
+        })
     }
 }
 
@@ -175,7 +173,8 @@ mod tests {
                     ..data
                 },
                 NOW
-            ),
+            )
+            .as_ref(),
             &weekly_only(&FONTS, data, NOW)
         );
     }

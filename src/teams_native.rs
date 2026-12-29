@@ -10,16 +10,15 @@ use core_foundation_sys::{
         kCFStringEncodingUTF8,
     },
 };
-use objc2::{class, msg_send, rc::autoreleasepool, runtime::AnyObject};
+use objc2::rc::autoreleasepool;
+use objc2_app_kit::NSRunningApplication;
+use objc2_foundation::ns_string;
 use std::{
     cell::{Cell, RefCell},
     ffi::CStr,
     ptr,
     time::{Duration, Instant},
 };
-
-#[link(name = "AppKit", kind = "framework")]
-unsafe extern "C" {}
 
 #[link(name = "ApplicationServices", kind = "framework")]
 unsafe extern "C" {
@@ -37,7 +36,7 @@ unsafe extern "C" {
     fn AXUIElementPerformAction(element: CFTypeRef, action: CFStringRef) -> i32;
 }
 
-// NSWorkspace updates its runningApplications snapshot on the main run loop.
+// AppKit updates running application snapshots on the main run loop.
 pub fn pump() {
     autoreleasepool(|_| unsafe {
         CFRunLoopRunInMode(kCFRunLoopDefaultMode, 0., 0);
@@ -45,38 +44,22 @@ pub fn pump() {
 }
 
 fn teams_pid() -> Result<Option<i32>, ()> {
-    // SAFETY: AppKit returns an NSArray of NSRunningApplication instances.
-    // All returned references remain borrowed inside this autorelease pool.
-    autoreleasepool(|_| unsafe {
-        let workspace: *const AnyObject = msg_send![class!(NSWorkspace), sharedWorkspace];
-        let apps: *const AnyObject = msg_send![workspace, runningApplications];
-        if apps.is_null() {
-            return Err(());
-        }
-        let count: usize = msg_send![apps, count];
+    autoreleasepool(|_| {
         let mut found = None;
-        for i in 0..count {
-            let app: *const AnyObject = msg_send![apps,objectAtIndex:i];
-            let bundle: *const AnyObject = msg_send![app, bundleIdentifier];
-            // NSString and CFString are toll-free bridged.
-            if !matches!(
-                text(bundle.cast()).as_deref(),
-                Some("com.microsoft.teams2" | "com.microsoft.teams")
-            ) {
-                continue;
-            }
-            let pid: i32 = msg_send![app, processIdentifier];
-            if pid <= 0 || found.replace(pid).is_some() {
-                return Err(());
-            }
-            let running: *const AnyObject =
-                msg_send![class!(NSRunningApplication),runningApplicationWithProcessIdentifier:pid];
-            if running.is_null() {
-                return Err(());
-            }
-            let same: bool = msg_send![running, isEqual:app];
-            if !same {
-                return Err(());
+        for bundle in [
+            ns_string!("com.microsoft.teams2"),
+            ns_string!("com.microsoft.teams"),
+        ] {
+            let apps = NSRunningApplication::runningApplicationsWithBundleIdentifier(bundle);
+            for app in apps.iter() {
+                let pid = app.processIdentifier();
+                if pid <= 0
+                    || found.replace(pid).is_some()
+                    || NSRunningApplication::runningApplicationWithProcessIdentifier(pid).as_deref()
+                        != Some(&*app)
+                {
+                    return Err(());
+                }
             }
         }
         Ok(found)
@@ -358,12 +341,13 @@ pub fn generation() -> u64 {
 }
 
 pub fn diagnose(enabled: bool) {
-    let status = match state(enabled) {
+    let pid = teams_pid();
+    let status = match resolve(pid, enabled, |pid| Ok(scan(pid)?.map(|t| t.state))) {
         State::Closed => "closed",
         State::Idle => "running, idle",
         State::Live => "verified meeting, live",
         State::Muted => "verified meeting, muted",
-        State::Unknown if teams_pid().is_err() => "ambiguous process",
+        State::Unknown if pid.is_err() => "ambiguous process",
         State::Unknown if !enabled => "running, sync disabled (NEO_TEAMS_AX=1 to enable)",
         State::Unknown if unsafe { AXIsProcessTrusted() } == 0 => {
             "running, Accessibility permission missing"
@@ -393,9 +377,16 @@ fn resolve(
 }
 
 pub fn state(enabled: bool) -> State {
+    live_state(enabled, teams_pid)
+}
+
+fn live_state(enabled: bool, discover: impl FnOnce() -> Result<Option<i32>, ()>) -> State {
     ARMED.set(false);
     let old = LAST.take();
-    resolve(teams_pid(), enabled, |pid| {
+    if !enabled {
+        return State::Unknown;
+    }
+    resolve(discover(), enabled, |pid| {
         Ok(scan(pid)?.map(|target| {
             if old.is_none_or(|prev| !prev.same_control(&target)) {
                 GENERATION.set(generation().wrapping_add(1));
@@ -495,8 +486,14 @@ mod tests {
         assert_eq!(classify(["Hang up"].into_iter()), Ok(Control::Leave));
     }
     #[test]
-    fn disabled_never_arms_a_press() {
-        assert!(matches!(state(false), State::Closed | State::Unknown));
+    fn disabled_live_worker_skips_app_discovery_and_disarms() {
+        ARMED.set(true);
+        assert_eq!(
+            live_state(false, || panic!("disabled app lookup")),
+            State::Unknown
+        );
+        assert!(!ARMED.get());
         assert!(LAST.take().is_none());
+        assert_eq!(live_state(true, || Ok(None)), State::Closed);
     }
 }

@@ -182,12 +182,16 @@ impl Control {
             muted,
         })
     }
-    fn apply(self, mute: bool) -> bool {
+    fn apply(self, mute: bool, still_valid: &impl Fn() -> bool) -> bool {
         let Some(current) = Self::inspect(self.device, self.element) else {
             return false;
         };
         if current.muted == mute {
             return true;
+        }
+        // The HAL checks above can block, even across a sleep.
+        if !still_valid() {
+            return false;
         }
         let value = u32::from(mute);
         // SAFETY: kAudioDevicePropertyMute accepts a UInt32, borrowed for this call.
@@ -469,7 +473,7 @@ pub fn diagnose() {
     }
 }
 
-pub fn set(expected: State, mute: bool) -> bool {
+pub fn set(expected: State, mute: bool, still_valid: impl Fn() -> bool) -> bool {
     let Some(shown) = LAST.take() else {
         return false;
     };
@@ -488,7 +492,7 @@ pub fn set(expected: State, mute: bool) -> bool {
         {
             return false;
         }
-        accepted &= control.apply(mute);
+        accepted &= control.apply(mute, &still_valid);
     }
     // Drivers may apply writes asynchronously. Only read back; never reissue.
     for _ in 0..6 {

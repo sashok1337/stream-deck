@@ -1,4 +1,4 @@
-use super::{Access, Config, Provider, native, worker};
+use super::{Access, Config, Provider, native};
 use anyhow::Result;
 use chrono::{Local, TimeZone};
 use std::time::{Duration, Instant};
@@ -55,7 +55,8 @@ pub fn diagnose(command: &str) -> Result<()> {
     let result = if command == "list" {
         store.fetch(0, 0, &cfg)
     } else {
-        worker::query(&store, &cfg, now)
+        // Do not count the live worker's prefetched occurrences.
+        store.fetch(now, now + cfg.visible_seconds() + 1, &cfg)
     };
     let (calendars, agenda) = match result {
         Err(err) => {
@@ -67,10 +68,7 @@ pub fn diagnose(command: &str) -> Result<()> {
         }
         Ok(result) => result,
     };
-    let allowed = calendars
-        .iter()
-        .filter(|c| !c.excluded && (cfg.ids.is_empty() || cfg.ids.contains(&c.id)))
-        .count();
+    let allowed = calendars.iter().filter(|c| c.selected(&cfg)).count();
     println!(
         "Calendars: {} available, {allowed} selected.",
         calendars.len()
@@ -86,7 +84,7 @@ pub fn diagnose(command: &str) -> Result<()> {
                 clean(&c.id),
                 c.account,
                 clean(&c.name),
-                if c.excluded { " (excluded)" } else { "" }
+                if !c.selected(&cfg) { " (excluded)" } else { "" }
             );
         }
         return Ok(());
@@ -113,7 +111,7 @@ pub fn diagnose(command: &str) -> Result<()> {
         if agenda.missing_links > 0 || agenda.meetings.is_empty() {
             println!("Compare with Calendar.app. Sync can lag or omit conference fields.");
         }
-    } else if let Some(m) = agenda.select(now, cfg.imminent) {
+    } else if let Some(m) = agenda.selection(now, &cfg).0 {
         let time = Local.timestamp_opt(m.start, 0).single().unwrap();
         let provider = match m.provider() {
             Provider::Meet => "Google Meet",

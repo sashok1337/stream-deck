@@ -24,6 +24,16 @@ pub struct Config {
 }
 
 impl Config {
+    pub fn visible_seconds(&self) -> i64 {
+        self.days * 86_400
+    }
+
+    /// Polls count from completion. Include both fetches and the time between
+    /// them so even a full-day reminder on a one-day display is available.
+    pub fn fetch_seconds(&self) -> i64 {
+        self.visible_seconds() + self.interval + 2 * super::worker::FETCH_GRACE + 1
+    }
+
     pub fn load() -> Result<Self> {
         Self::parse(|name| std::env::var_os(name).map(|s| s.to_string_lossy().into_owned()))
     }

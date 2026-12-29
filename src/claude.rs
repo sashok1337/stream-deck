@@ -1,6 +1,6 @@
 use crate::{
     claude_probe,
-    model::{Claude, Limits, Window},
+    model::{Claude, Limits, Period, Window},
 };
 use anyhow::{Context, Result, ensure};
 use chrono::Utc;
@@ -86,21 +86,16 @@ fn changed(dir: &Path, previous: &mut Option<Revision>) -> Result<Option<Claude>
 }
 
 fn decode(bytes: &[u8]) -> Result<Claude> {
-    let value: Value =
+    let mut value: Value =
         serde_json::from_slice(bytes).map_err(|_| anyhow::anyhow!("invalid cache"))?;
     let now = Utc::now().timestamp();
-    let window = |key: &str| {
-        let w: Window = serde_json::from_value(value[key].clone()).ok()?;
-        let w = match w.reset {
-            Some(time) => Window::new(w.used, time, w.observed_ms)?,
-            None if key == "five_hour" && w.used == 0. => Window::inactive_session(w.observed_ms),
-            None => return None,
-        };
-        w.current(now).then_some(w)
+    let mut window = |key: &str, period: Period| {
+        let w: Window = serde_json::from_value(value.get_mut(key)?.take()).ok()?;
+        (period.accepts(&w) && w.current(now)).then_some(w)
     };
     let data = Claude {
-        five_hour: window("five_hour"),
-        seven_day: window("seven_day"),
+        five_hour: window("five_hour", Period::Session),
+        seven_day: window("seven_day", Period::Week),
     };
     ensure!(data != Claude::default(), "no current Claude limits");
     Ok(data)
@@ -133,22 +128,26 @@ fn parse(input: impl Read, observed_ms: i64) -> Result<Claude> {
     let Some(limits) = status.rate_limits else {
         return Ok(Claude::default());
     };
-    let window = |v: Option<Value>| {
+    let window = |v: Option<Value>, period: Period| {
         let v = v?;
         Window::new(
             v["used_percentage"].as_f64()?,
             v["resets_at"].as_i64()?,
             observed_ms,
         )
+        .filter(|w| period.accepts(w))
     };
     Ok(Claude {
-        five_hour: window(limits.five_hour),
-        seven_day: window(limits.seven_day),
+        five_hour: window(limits.five_hour, Period::Session),
+        seven_day: window(limits.seven_day, Period::Week),
     })
 }
 
-fn merge(slot: &mut Option<Window>, incoming: Option<Window>) {
-    let Some(new) = incoming else { return };
+fn merge(slot: &mut Option<Window>, incoming: Option<Window>, period: Period) {
+    *slot = slot.filter(|w| period.accepts(w));
+    let Some(new) = incoming.filter(|w| period.accepts(w)) else {
+        return;
+    };
     // A delayed helper may finish last. For a tie, prefer the later reset
     // and then higher usage within that same limit window.
     if slot.is_none_or(|old| {
@@ -173,6 +172,11 @@ fn merge(slot: &mut Option<Window>, incoming: Option<Window>) {
     }
 }
 
+fn merge_limits(dest: &mut Claude, incoming: Claude) {
+    merge(&mut dest.five_hour, incoming.five_hour, Period::Session);
+    merge(&mut dest.seven_day, incoming.seven_day, Period::Week);
+}
+
 fn save(dir: &Path, incoming: Claude) -> Result<()> {
     DirBuilder::new().recursive(true).mode(0o700).create(dir)?;
     // Lock the directory, since atomic replacement changes the file's inode.
@@ -189,8 +193,7 @@ fn save(dir: &Path, incoming: Claude) -> Result<()> {
     }
     let old = load(dir).unwrap_or_default();
     let mut data = old;
-    merge(&mut data.five_hour, incoming.five_hour);
-    merge(&mut data.seven_day, incoming.seven_day);
+    merge_limits(&mut data, incoming);
     if data != old {
         // NamedTempFile creates a private 0600 file on Unix.
         let mut file = NamedTempFile::new_in(dir)?;
@@ -223,12 +226,10 @@ fn next_probe(last: i64, data: Claude, retry_at: Option<i64>) -> i64 {
 }
 
 fn publish(limits: &Mutex<Limits>, data: Claude) {
-    let dest = &mut limits.lock().unwrap().claude;
-    merge(&mut dest.five_hour, data.five_hour);
-    merge(&mut dest.seven_day, data.seven_day);
+    merge_limits(&mut limits.lock().unwrap().claude, data);
 }
 
-pub fn monitor(stop: &AtomicBool, limits: &Mutex<Limits>) {
+pub fn monitor(stop: &AtomicBool, limits: &Mutex<Limits>, cli: &crate::live::CliSlot) {
     let mut last = None;
     let mut retry_at = None;
     let mut revision = None;
@@ -251,9 +252,14 @@ pub fn monitor(stop: &AtomicBool, limits: &Mutex<Limits>) {
         if last.is_none_or(|t| {
             now < t || now >= next_probe(t, data, retry_at) || (woke && stale && now - t >= 60)
         }) {
-            last = Some(now);
+            let Some(result) = cli.run(stop, || {
+                last = Some(Utc::now().timestamp());
+                claude_probe::probe(stop)
+            }) else {
+                return;
+            };
             retry_at = None;
-            match claude_probe::probe(stop) {
+            match result {
                 Ok(probe) => {
                     retry_at = probe.retry_at;
                     let fresh = probe.limits;
@@ -327,9 +333,9 @@ mod tests {
     #[test]
     fn terminal_readings_keep_the_precise_status_line_reset() {
         let mut slot = Window::new(1., 1259, 1_000_000);
-        merge(&mut slot, Window::new(2., 1200, 1_100_000));
+        merge(&mut slot, Window::new(2., 1200, 1_100_000), Period::Session);
         assert_eq!(slot, Window::new(2., 1259, 1_100_000));
-        merge(&mut slot, None);
+        merge(&mut slot, None, Period::Session);
         assert_eq!(slot, Window::new(2., 1259, 1_100_000));
     }
 
@@ -380,15 +386,57 @@ mod tests {
     }
 
     #[test]
+    fn status_and_cache_bound_each_reset_from_observation_time() {
+        let now = Utc::now().timestamp();
+        let observed = (now - 120) * 1000;
+        let five = observed / 1000 + 5 * 3600 + 60;
+        let week = observed / 1000 + 7 * 86400 + 60;
+        for (short, long, valid_short, valid_long) in [
+            (five, week, true, true),
+            (five + 1, week, false, true),
+            (five, week + 1, true, false),
+            (now + 30 * 86400, week, false, true),
+        ] {
+            let payload = serde_json::json!({"rate_limits": {
+                "five_hour": {"used_percentage": 20, "resets_at": short},
+                "seven_day": {"used_percentage": 30, "resets_at": long}
+            }});
+            let cached = Claude {
+                five_hour: Window::new(20., short, observed),
+                seven_day: Window::new(30., long, observed),
+            };
+            let parsed = parse(payload.to_string().as_bytes(), observed).unwrap();
+            assert_eq!(parsed.five_hour.is_some(), valid_short);
+            assert_eq!(parsed.seven_day.is_some(), valid_long);
+            assert_eq!(
+                decode(&serde_json::to_vec(&cached).unwrap()).unwrap(),
+                parsed
+            );
+        }
+    }
+
+    #[test]
+    fn bogus_reset_cannot_block_a_valid_replacement_or_displace_it() {
+        for period in [Period::Session, Period::Week] {
+            let mut slot = Window::new(93., 30 * 86400, 100_000);
+            let valid = Window::new(1., 3700, 101_000);
+            merge(&mut slot, valid, period);
+            assert_eq!(slot, valid);
+            merge(&mut slot, Window::new(93., 30 * 86400, 102_000), period);
+            assert_eq!(slot, valid);
+        }
+    }
+
+    #[test]
     fn late_writers_cannot_regress_newer_limits() {
         let newest = Window::new(40., 200, 120_000);
         let mut slot = newest;
-        merge(&mut slot, Window::new(12., 200, 110_000));
-        merge(&mut slot, Window::new(99., 190, 130_000));
-        merge(&mut slot, Window::new(12., 200, 120_000));
-        merge(&mut slot, None);
+        merge(&mut slot, Window::new(12., 200, 110_000), Period::Session);
+        merge(&mut slot, Window::new(99., 190, 130_000), Period::Session);
+        merge(&mut slot, Window::new(12., 200, 120_000), Period::Session);
+        merge(&mut slot, None, Period::Session);
         assert_eq!(slot, newest);
-        merge(&mut slot, Window::new(0., 300, 220_000));
+        merge(&mut slot, Window::new(0., 300, 220_000), Period::Session);
         assert_eq!(slot, Window::new(0., 300, 220_000));
     }
 
