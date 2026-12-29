@@ -71,7 +71,9 @@ pub fn export() -> Result<()> {
     std::fs::create_dir_all(output)?;
     let fonts = Fonts::load()?;
     let (metrics, limits, time) = fixture();
+    use crate::{audio::State as Inputs, teams::State::*};
     let mut keys = render::keys(&fonts, &metrics, limits, time.and_utc().timestamp());
+    keys[4] = render::microphone(&fonts, Muted, Inputs::Muted);
     let clock = render::clock(&fonts, time);
     for (i, key) in keys.iter().enumerate() {
         key.save(output.join(format!("key-{i}.png")))?;
@@ -108,8 +110,38 @@ pub fn export() -> Result<()> {
         },
         codex: None,
     };
-    let keys = render::keys(&fonts, &extremes, extremes_limits, now);
+    let mut keys = render::keys(&fonts, &extremes, extremes_limits, now);
+    keys[4] = render::microphone(&fonts, Muted, Inputs::Live);
     composite(&keys, &render::clock(&fonts, midnight)).save(output.join("edge-cases.png"))?;
+    let mut strip = RgbImage::from_pixel(520, 112, Rgb([38; 3]));
+    for (i, (name, state)) in [
+        ("closed", Closed),
+        ("idle", Idle),
+        ("unknown", Unknown),
+        ("muted", Muted),
+        ("live", Live),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let inputs = if state == Muted {
+            Inputs::Muted
+        } else {
+            Inputs::Live
+        };
+        let image = render::microphone(&fonts, state, inputs);
+        image.save(output.join(format!("teams-{name}.png")))?;
+        imageops::replace(&mut strip, &image, 4 + 104 * i as i64, 8);
+    }
+    strip.save(output.join("teams.png"))?;
+    for (name, input) in [
+        ("mixed", Inputs::Mixed),
+        ("partial", Inputs::PartialMuted),
+        ("unavailable", Inputs::Unavailable),
+    ] {
+        render::microphone(&fonts, Closed, input)
+            .save(output.join(format!("inputs-{name}.png")))?;
+    }
     println!("Wrote {}", output.canonicalize()?.display());
     Ok(())
 }

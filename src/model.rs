@@ -7,7 +7,8 @@ const STALE_AFTER: i64 = 15 * 60;
 #[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq)]
 pub struct Window {
     pub used: f64,
-    pub reset: i64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reset: Option<i64>,
     pub observed_ms: i64,
 }
 
@@ -19,12 +20,26 @@ impl Window {
             && reset <= 253402300799)
             .then_some(Self {
                 used,
-                reset,
+                reset: Some(reset),
                 observed_ms,
             })
     }
+    // Claude sometimes explicitly shows zero use before a session has begun.
+    // No reset exists yet. Discard this observation after two polling periods.
+    pub fn inactive_session(observed_ms: i64) -> Self {
+        Self {
+            used: 0.,
+            reset: None,
+            observed_ms,
+        }
+    }
     pub fn current(self, now: i64) -> bool {
-        self.reset > now && self.observed_ms / 1000 <= now + 5
+        self.observed_ms > 0
+            && self.observed_ms / 1000 <= now + 5
+            && self.reset.map_or_else(
+                || self.used == 0. && now - self.observed_ms / 1000 < 2 * STALE_AFTER,
+                |reset| reset > now,
+            )
     }
     pub fn stale(self, now: i64) -> bool {
         now - self.observed_ms / 1000 >= STALE_AFTER

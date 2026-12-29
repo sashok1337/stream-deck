@@ -3,6 +3,7 @@ use crate::{
     device::{self, Frame, Latest},
     model::{Limits, Metrics},
     render::{self, Fonts},
+    teams,
 };
 use anyhow::{Context, Result, ensure};
 use chrono::{Local, Timelike};
@@ -16,7 +17,13 @@ use std::{
 };
 use sysinfo::System;
 
-fn dashboard(fonts: Fonts, latest: Latest, limits: Arc<Mutex<Limits>>, stop: &AtomicBool) {
+fn dashboard(
+    fonts: Fonts,
+    latest: Latest,
+    limits: Arc<Mutex<Limits>>,
+    stop: &AtomicBool,
+    controller: &teams::Controller,
+) {
     let mut system = System::new();
     let mut metrics = Metrics::default();
     let mut last = None;
@@ -47,8 +54,10 @@ fn dashboard(fonts: Fonts, latest: Latest, limits: Arc<Mutex<Limits>>, stop: &At
             render::clock(&fonts, local)
         };
         let snapshot = *limits.lock().unwrap();
-        let keys = render::keys(&fonts, &metrics, snapshot, now.timestamp());
-        *latest.lock().unwrap() = Arc::new(Frame { keys, clock });
+        let mut keys = render::keys(&fonts, &metrics, snapshot, now.timestamp());
+        let teams = *controller.reading.lock().unwrap();
+        keys[4] = render::microphone(&fonts, teams.state, teams.inputs);
+        *latest.lock().unwrap() = Arc::new(Frame { keys, clock, teams });
         // Align samples and clock updates with local second boundaries.
         let nanos = Local::now().timestamp_subsec_nanos();
         thread::park_timeout(
@@ -68,6 +77,7 @@ pub fn run() -> Result<()> {
     let signal = stop.clone();
     ctrlc::set_handler(move || signal.store(true, Ordering::Relaxed))?;
     let limits = Arc::new(Mutex::new(Limits::default()));
+    let (controller, rx) = teams::Controller::new();
     let now = Local::now();
     let latest = Arc::new(Mutex::new(Arc::new(Frame {
         keys: render::keys(
@@ -77,19 +87,16 @@ pub fn run() -> Result<()> {
             now.timestamp(),
         ),
         clock: render::clock(&fonts, now.naive_local()),
+        teams: teams::Reading::default(),
     })));
     eprintln!("Neo main running. Press Ctrl-C to stop.");
     thread::scope(|s| {
-        let worker = s.spawn(|| dashboard(fonts, latest.clone(), limits.clone(), &stop));
-        let cache = s.spawn(|| {
-            while !stop.load(Ordering::Relaxed) {
-                let claude = claude::read().unwrap_or_default();
-                limits.lock().unwrap().claude = claude;
-                thread::park_timeout(Duration::from_secs(1));
-            }
-        });
+        let worker =
+            s.spawn(|| dashboard(fonts, latest.clone(), limits.clone(), &stop, &controller));
+        let cache = s.spawn(|| claude::monitor(&stop, &limits));
+        s.spawn(|| teams::run(&controller, rx, &stop));
         s.spawn(|| codex::run(stop.clone(), limits.clone()));
-        device::run(latest.clone(), &stop, brightness);
+        device::run(latest.clone(), &stop, brightness, &controller);
         worker.thread().unpark();
         cache.thread().unpark();
     });

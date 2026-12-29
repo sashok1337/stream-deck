@@ -1,3 +1,5 @@
+mod mic;
+pub use mic::icon as microphone;
 mod text;
 use crate::model::{History, Limits, Metrics, SAMPLES, Window, countdown};
 use chrono::NaiveDateTime;
@@ -88,7 +90,9 @@ impl Bar {
             Self {
                 used: window.used,
                 percent: format!("{stale}{:.0}%", window.used),
-                remaining: countdown(window.reset - now),
+                remaining: window
+                    .reset
+                    .map_or_else(|| "--".into(), |t| countdown(t - now)),
             }
         } else {
             Self {

@@ -1,6 +1,8 @@
 use crate::{
     input::{App, Buttons},
     render::{Keys, ORANGE},
+    teams::{Controller, Reading},
+    teams_native,
 };
 use anyhow::{Context, Result};
 use elgato_streamdeck::{
@@ -36,6 +38,7 @@ pub fn proof(pixels: &RgbImage, lcd: bool) -> image::ImageResult<RgbImage> {
 pub struct Frame {
     pub keys: Keys,
     pub clock: RgbImage,
+    pub teams: Reading,
 }
 pub type Latest = Arc<Mutex<Arc<Frame>>>;
 
@@ -82,12 +85,13 @@ fn paint(deck: &StreamDeck, frame: &Frame, old: Option<&Frame>, brightness: u8) 
     Ok(())
 }
 
-fn session(latest: &Latest, stop: &AtomicBool, brightness: u8) -> Result<()> {
+fn session(latest: &Latest, stop: &AtomicBool, brightness: u8, teams: &Controller) -> Result<()> {
     let deck = discover(true)?.expect("connection requested");
     let mut previous: Option<Arc<Frame>> = None;
     let mut buttons = Buttons::default();
     let mut last = SystemTime::now();
     while !stop.load(Ordering::Relaxed) {
+        teams_native::pump();
         // Wall time advances over macOS sleep. Resend even unchanged pixels on wake.
         let now = SystemTime::now();
         if !now
@@ -98,6 +102,7 @@ fn session(latest: &Latest, stop: &AtomicBool, brightness: u8) -> Result<()> {
         }
         last = now;
         let frame = latest.lock().unwrap().clone();
+        let shown = frame.teams;
         if previous.as_ref().is_none_or(|p| !Arc::ptr_eq(&frame, p)) {
             paint(&deck, &frame, previous.as_deref(), brightness)?;
             if previous.is_none() {
@@ -107,19 +112,23 @@ fn session(latest: &Latest, stop: &AtomicBool, brightness: u8) -> Result<()> {
         }
         if let StreamDeckInput::ButtonStateChange(report) =
             deck.read_input(Some(Duration::from_millis(40)))?
+            && buttons.update(&report, App::open)
         {
-            buttons.update(&report, App::open);
+            teams.press(shown);
         }
     }
+    // A cached red icon would be misleading once monitoring has stopped.
+    deck.write_image(4, &encode(&RgbImage::new(96, 96), false)?)?;
+    deck.flush()?;
     Ok(())
 }
 
-pub fn run(latest: Latest, stop: &AtomicBool, brightness: u8) {
+pub fn run(latest: Latest, stop: &AtomicBool, brightness: u8, teams: &Controller) {
     let mut delay = 1;
     let mut previous = String::new();
     while !stop.load(Ordering::Relaxed) {
         let start = SystemTime::now();
-        if let Err(err) = session(&latest, stop, brightness) {
+        if let Err(err) = session(&latest, stop, brightness, teams) {
             let message = err.to_string();
             if message != previous || start.elapsed().is_ok_and(|t| t > Duration::from_secs(5)) {
                 eprintln!("{message}. Retrying automatically.");
@@ -127,6 +136,7 @@ pub fn run(latest: Latest, stop: &AtomicBool, brightness: u8) {
                 delay = 1;
             }
             for _ in 0..delay * 10 {
+                teams_native::pump();
                 if stop.load(Ordering::Relaxed) {
                     return;
                 }

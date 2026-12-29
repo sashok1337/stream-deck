@@ -1,0 +1,16 @@
+Usage   Stats
+
+  Current session
+  ████████▏                              16% used
+  Resets 1:55am (UTC) · 1h 27m of 5h
+
+  Current week (all models)
+  ████████████████████████████████████   92% used
+  Resets Jan 1 at 2:25 PM (UTC) · day 7 of 7
+
+  Current week (Sonnet only)
+  █▏                                     2% used
+  Resets Jan 2 at 3am (UTC)
+
+  What's contributing to your limits usage?
+  Projects   45%    Other   55%

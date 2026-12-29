@@ -1,0 +1,524 @@
+//! Core Audio HAL input mute controls only. Never starts audio I/O, changes a
+//! volume or default device, or sends a property to the output scope.
+use core_foundation_sys::base::{CFEqual, CFRelease, CFTypeRef};
+use std::{
+    cell::{Cell, RefCell},
+    ffi::c_void,
+    ptr, thread,
+    time::Duration,
+};
+
+#[derive(Debug, Copy, Clone, PartialEq, Eq)]
+pub enum State {
+    Muted,
+    PartialMuted,
+    Live,
+    Mixed,
+    Unavailable,
+}
+
+// AudioHardware.h and AudioHardwareBase.h. Element zero is the whole scope.
+const SYSTEM: u32 = 1;
+const INPUT: u32 = u32::from_be_bytes(*b"inpt");
+const GLOBAL: u32 = u32::from_be_bytes(*b"glob");
+#[repr(C)]
+struct Address {
+    selector: u32,
+    scope: u32,
+    element: u32,
+}
+impl Address {
+    fn new(selector: &[u8; 4], scope: u32, element: u32) -> Self {
+        Self {
+            selector: u32::from_be_bytes(*selector),
+            scope,
+            element,
+        }
+    }
+    fn mute(element: u32) -> Self {
+        Self::new(b"mute", INPUT, element)
+    }
+}
+
+// AudioStreamBasicDescription from CoreAudioBaseTypes.h.
+#[derive(Copy, Clone, Default)]
+#[repr(C)]
+struct Format {
+    sample_rate: f64,
+    format_id: u32,
+    flags: u32,
+    bytes_per_packet: u32,
+    frames_per_packet: u32,
+    bytes_per_frame: u32,
+    channels_per_frame: u32,
+    bits_per_channel: u32,
+    reserved: u32,
+}
+
+#[link(name = "CoreAudio", kind = "framework")]
+unsafe extern "C" {
+    fn AudioObjectGetPropertyDataSize(
+        id: u32,
+        addr: &Address,
+        qsize: u32,
+        qualifier: *const c_void,
+        size: &mut u32,
+    ) -> i32;
+    fn AudioObjectGetPropertyData(
+        id: u32,
+        addr: &Address,
+        qsize: u32,
+        qualifier: *const c_void,
+        size: &mut u32,
+        data: *mut c_void,
+    ) -> i32;
+    fn AudioObjectIsPropertySettable(id: u32, addr: &Address, writable: &mut u8) -> i32;
+    fn AudioObjectSetPropertyData(
+        id: u32,
+        addr: &Address,
+        qsize: u32,
+        qualifier: *const c_void,
+        size: u32,
+        data: *const c_void,
+    ) -> i32;
+}
+
+// Only HAL identifiers, flags, stream formats and CF object pointers are read here.
+// Reject truncation, including a device list that shrank between calls.
+fn read<T: Copy>(id: u32, addr: &Address, out: &mut [T]) -> Option<()> {
+    let bytes = u32::try_from(size_of_val(out)).ok()?;
+    let mut size = bytes;
+    // SAFETY: the aligned writable slice covers the byte count passed to HAL.
+    let status = unsafe {
+        AudioObjectGetPropertyData(id, addr, 0, ptr::null(), &mut size, out.as_mut_ptr().cast())
+    };
+    (status == 0 && size == bytes).then_some(())
+}
+
+fn ids(id: u32, addr: Address) -> Option<Vec<u32>> {
+    let mut bytes = 0;
+    if unsafe { AudioObjectGetPropertyDataSize(id, &addr, 0, ptr::null(), &mut bytes) } != 0
+        || !bytes.is_multiple_of(4)
+        || bytes > 65536
+    {
+        return None;
+    }
+    let mut ids = vec![0; bytes as usize / 4];
+    if !ids.is_empty() {
+        read(id, &addr, &mut ids)?
+    }
+    Some(ids)
+}
+
+fn scalar(id: u32, addr: &Address) -> Option<u32> {
+    let mut out = [0u32];
+    read(id, addr, &mut out)?;
+    Some(out[0])
+}
+
+#[derive(Debug, Copy, Clone, Eq, PartialEq)]
+struct Control {
+    device: u32,
+    element: u32,
+    muted: bool,
+}
+impl Control {
+    fn inspect(device: u32, element: u32) -> Option<Self> {
+        let addr = Address::mute(element);
+        let mut writable = 0;
+        if unsafe { AudioObjectIsPropertySettable(device, &addr, &mut writable) } != 0
+            || writable == 0
+        {
+            return None;
+        }
+        let muted = match scalar(device, &addr)? {
+            0 => false,
+            1 => true,
+            _ => return None,
+        };
+        Some(Self {
+            device,
+            element,
+            muted,
+        })
+    }
+    fn apply(self, mute: bool) -> bool {
+        let Some(current) = Self::inspect(self.device, self.element) else {
+            return false;
+        };
+        if current.muted == mute {
+            return true;
+        }
+        let value = u32::from(mute);
+        // SAFETY: kAudioDevicePropertyMute accepts a UInt32, borrowed for this call.
+        unsafe {
+            AudioObjectSetPropertyData(
+                self.device,
+                &Address::mute(self.element),
+                0,
+                ptr::null(),
+                4,
+                ptr::from_ref(&value).cast(),
+            ) == 0
+        }
+    }
+}
+
+// Do not expose a device UID in logs or store it on disk. HAL object IDs can
+// be recycled after unplugging. Compare the opaque CFStrings before unmuting.
+struct Uid(CFTypeRef);
+impl Uid {
+    fn get(device: u32) -> Option<Self> {
+        let mut uid = [ptr::null::<c_void>()];
+        read(device, &Address::new(b"uid ", GLOBAL, 0), &mut uid)?;
+        if uid[0].is_null() {
+            None
+        } else {
+            Some(Self(uid[0]))
+        }
+    }
+}
+impl PartialEq for Uid {
+    fn eq(&self, other: &Self) -> bool {
+        unsafe { CFEqual(self.0, other.0) != 0 }
+    }
+}
+impl Drop for Uid {
+    fn drop(&mut self) {
+        // kAudioDevicePropertyDeviceUID transfers a retained reference.
+        unsafe { CFRelease(self.0) }
+    }
+}
+
+#[derive(PartialEq)]
+struct Input {
+    device: u32,
+    uid: Option<Uid>,
+    missing: usize,
+}
+
+#[derive(Default, PartialEq)]
+struct Snapshot {
+    inputs: Vec<Input>,
+    controls: Vec<Control>,
+    // Number of devices with at least one unaccounted-for input channel.
+    unknown: usize,
+}
+
+impl Snapshot {
+    fn collect() -> Self {
+        let mut result = Self::default();
+        let Some(devices) = ids(SYSTEM, Address::new(b"dev#", GLOBAL, 0)) else {
+            result.unknown = 1;
+            return result;
+        };
+        for device in devices {
+            let streams = ids(device, Address::new(b"stm#", INPUT, 0));
+            if streams.as_ref().is_some_and(Vec::is_empty) {
+                continue;
+            }
+            let missing = match streams {
+                Some(streams) if scalar(device, &Address::new(b"livn", GLOBAL, 0)) == Some(1) => {
+                    result.inspect(device, streams)
+                }
+                _ => 1,
+            };
+            result.inputs.push(Input {
+                device,
+                uid: Uid::get(device),
+                missing,
+            });
+            result.unknown += usize::from(missing > 0);
+        }
+        result.inputs.sort_by_key(|input| input.device);
+        result
+            .controls
+            .sort_unstable_by_key(|c| (c.device, c.element));
+        result.controls.dedup();
+        result
+    }
+
+    fn inspect(&mut self, device: u32, streams: Vec<u32>) -> usize {
+        if let Some(main) = Control::inspect(device, 0) {
+            self.controls.push(main);
+            return 0;
+        }
+        // Some interfaces have no main mute and expose individual channels.
+        // Look up each stream's actual starting element rather than assuming
+        // stream numbers are one-based channel numbers.
+        let mut missing = 0;
+        for stream in streams {
+            let Some(channels) = channels(stream) else {
+                missing += 1;
+                continue;
+            };
+            for element in channels {
+                match Control::inspect(device, element) {
+                    Some(c) => self.controls.push(c),
+                    None => missing += 1,
+                }
+            }
+        }
+        missing
+    }
+
+    fn state(&self) -> State {
+        let total = self.controls.len();
+        let muted = self.controls.iter().filter(|c| c.muted).count();
+        if total == 0 {
+            State::Unavailable
+        } else if muted == 0 {
+            State::Live
+        } else if muted < total {
+            State::Mixed
+        } else if self.unknown > 0 {
+            State::PartialMuted
+        } else {
+            State::Muted
+        }
+    }
+
+    fn authorized(&self, shown: &Self, expected: State, mute: bool) -> bool {
+        let retrying_partial = expected == State::PartialMuted
+            && self.state() == State::Mixed
+            && PARTIAL.with_borrow(|p| p.as_ref() == Some(self));
+        if expected != self.state() && !retrying_partial {
+            return false;
+        }
+        match (expected, mute) {
+            (State::Live | State::Mixed, true) => self == shown,
+            (State::Muted | State::PartialMuted, false) => {
+                self == shown
+                    && self.controls.iter().all(|c| {
+                        self.inputs
+                            .iter()
+                            .any(|i| i.uid.is_some() && i.device == c.device)
+                    })
+            }
+            _ => false,
+        }
+    }
+
+    fn confirmed(&self, before: &Self, mute: bool) -> bool {
+        !self.controls.is_empty()
+            && self.controls.len() == before.controls.len()
+            && self.unknown == before.unknown
+            && self.inputs == before.inputs
+            && self
+                .controls
+                .iter()
+                .zip(&before.controls)
+                .all(|(after, old)| {
+                    after.device == old.device
+                        && after.element == old.element
+                        && after.muted == mute
+                })
+    }
+}
+
+fn channels(stream: u32) -> Option<std::ops::Range<u32>> {
+    let first = scalar(stream, &Address::new(b"schn", GLOBAL, 0))?;
+    let mut description = [Format::default()];
+    read(stream, &Address::new(b"sfmt", GLOBAL, 0), &mut description)?;
+    let count = description[0].channels_per_frame;
+    if first == 0 || !(1..=4096).contains(&count) {
+        return None;
+    }
+    Some(first..first.checked_add(count)?)
+}
+
+thread_local! {
+    static LAST: RefCell<Option<Snapshot>>=const{RefCell::new(None)};
+    static GENERATION: Cell<u64>=const{Cell::new(0)};
+    // Some virtual drivers report success, yet ignore the write. Only the
+    // exact partial result of our own mute may be undone by the next press.
+    static PARTIAL: RefCell<Option<Snapshot>>=const{RefCell::new(None)};
+}
+
+pub fn generation() -> u64 {
+    GENERATION.get()
+}
+
+pub fn state() -> State {
+    let now = Snapshot::collect();
+    let state = PARTIAL.with_borrow_mut(|partial| {
+        if partial.as_ref() == Some(&now) {
+            State::PartialMuted
+        } else {
+            *partial = None;
+            now.state()
+        }
+    });
+    if LAST.take().is_none_or(|old| old != now) {
+        GENERATION.set(generation().wrapping_add(1));
+    }
+    LAST.set(Some(now));
+    state
+}
+
+fn transport(device: u32) -> &'static str {
+    match &scalar(device, &Address::new(b"tran", GLOBAL, 0))
+        .unwrap_or_default()
+        .to_be_bytes()
+    {
+        b"usb " => "USB",
+        b"bltn" => "built-in",
+        b"blue" | b"blea" => "Bluetooth",
+        b"grup" => "aggregate",
+        b"virt" => "virtual",
+        b"thun" => "Thunderbolt",
+        b"ccwd" | b"ccwl" => "continuity",
+        _ => "other",
+    }
+}
+
+pub fn diagnose() {
+    let snapshot = Snapshot::collect();
+    println!(
+        "Core Audio: {} inputs, {} unknown or incomplete ({:?})",
+        snapshot.inputs.len(),
+        snapshot.unknown,
+        snapshot.state()
+    );
+    for input in snapshot.inputs {
+        let controls = snapshot
+            .controls
+            .iter()
+            .filter(|c| c.device == input.device);
+        let muted = controls.clone().filter(|c| c.muted).count();
+        println!(
+            "  {} input: {} writable, {muted} muted, {} unavailable",
+            transport(input.device),
+            controls.count(),
+            input.missing
+        );
+    }
+}
+
+pub fn set(expected: State, mute: bool) -> bool {
+    let Some(shown) = LAST.take() else {
+        return false;
+    };
+    let before = Snapshot::collect();
+    if !before.authorized(&shown, expected, mute) {
+        return false;
+    }
+    PARTIAL.take();
+    // A failing device must not prevent the remaining inputs from being muted.
+    let mut accepted = true;
+    for control in &before.controls {
+        if !mute
+            && !before.inputs.iter().any(|i| {
+                i.device == control.device && i.uid.is_some() && i.uid == Uid::get(control.device)
+            })
+        {
+            return false;
+        }
+        accepted &= control.apply(mute);
+    }
+    // Drivers may apply writes asynchronously. Only read back; never reissue.
+    for _ in 0..6 {
+        thread::sleep(Duration::from_millis(40));
+        if Snapshot::collect().confirmed(&before, mute) {
+            return accepted;
+        }
+    }
+    let after = Snapshot::collect();
+    if mute && before.inputs == after.inputs && after.state() == State::Mixed {
+        PARTIAL.set(Some(after));
+    }
+    false
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    fn snapshot(values: &[bool], unknown: usize) -> Snapshot {
+        Snapshot {
+            inputs: Vec::new(),
+            unknown,
+            controls: values
+                .iter()
+                .enumerate()
+                .map(|(i, &muted)| Control {
+                    device: i as u32 + 10,
+                    element: 0,
+                    muted,
+                })
+                .collect(),
+        }
+    }
+    #[test]
+    fn supported_inputs_do_not_hide_unknowns() {
+        assert_eq!(snapshot(&[], 0).state(), State::Unavailable);
+        assert_eq!(snapshot(&[], 1).state(), State::Unavailable);
+        assert_eq!(snapshot(&[false, false], 0).state(), State::Live);
+        assert_eq!(snapshot(&[true, false], 1).state(), State::Mixed);
+        assert_eq!(snapshot(&[true, true], 1).state(), State::PartialMuted);
+        assert_eq!(snapshot(&[true, true], 0).state(), State::Muted);
+    }
+    #[test]
+    fn refuses_unmute_after_hotplug_or_missing_identity() {
+        use core_foundation_sys::string::{CFStringCreateWithCString, kCFStringEncodingUTF8};
+        let fake = |uid: &std::ffi::CStr| {
+            let mut observed = snapshot(&[true], 0);
+            let name = unsafe {
+                CFStringCreateWithCString(ptr::null(), uid.as_ptr(), kCFStringEncodingUTF8)
+            };
+            assert!(!name.is_null());
+            observed.inputs.push(Input {
+                device: 10,
+                uid: Some(Uid(name.cast())),
+                missing: 0,
+            });
+            observed
+        };
+        let shown = fake(c"input-a");
+        let mut actual = fake(c"input-a");
+        assert!(actual.authorized(&shown, State::Muted, false));
+        actual.controls[0].device = 42;
+        assert!(!actual.authorized(&shown, State::Muted, false));
+        actual = fake(c"input-b");
+        assert!(!actual.authorized(&shown, State::Muted, false));
+        actual.inputs[0].uid = None;
+        assert!(!actual.authorized(&actual, State::Muted, false));
+        let mixed = snapshot(&[false, true], 0);
+        assert!(!mixed.authorized(&mixed, State::Mixed, false));
+        assert!(mixed.authorized(&mixed, State::Mixed, true));
+        let mut partial = fake(c"input-a");
+        partial.controls.push(Control {
+            device: 10,
+            element: 1,
+            muted: false,
+        });
+        assert!(!partial.authorized(&partial, State::PartialMuted, false));
+        PARTIAL.set(Some(partial));
+        let mut same = fake(c"input-a");
+        same.controls.push(Control {
+            device: 10,
+            element: 1,
+            muted: false,
+        });
+        assert!(same.authorized(&same, State::PartialMuted, false));
+        same.controls[1].element = 2;
+        assert!(!same.authorized(&same, State::PartialMuted, false));
+        PARTIAL.take();
+    }
+
+    #[test]
+    fn confirmation_requires_same_inputs_and_every_channel() {
+        let mut before = snapshot(&[false, false], 1);
+        before.controls[1].device = 10;
+        before.controls[0].element = 1;
+        before.controls[1].element = 2;
+        let mut after = snapshot(&[true, true], 1);
+        assert!(!after.confirmed(&before, true));
+        after.controls = before.controls.clone();
+        after.controls[0].muted = true;
+        assert!(!after.confirmed(&before, true));
+        after.controls[1].muted = true;
+        assert!(after.confirmed(&before, true));
+        after.unknown += 1;
+        assert!(!after.confirmed(&before, true));
+    }
+}

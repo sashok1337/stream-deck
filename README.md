@@ -16,12 +16,14 @@ Preview needs no hardware or accounts. Open [the composite](target/preview/compo
 
 Doctor checks the device, apps, CLI and cache without changing them. For daily use, run `cargo build --release --locked` and then `NEO_BRIGHTNESS=45 ./target/release/neo --live` (0–100, default 45). Keep the terminal open. Ctrl-C stops the dashboard.
 
-| Key | Display | Press to focus or open |
+| Key | Display | Press |
 |---|---|---|
-| 0 | All-core CPU usage | Activity Monitor |
-| 1 | RAM in use | Activity Monitor |
-| 2 | Claude five-hour and seven-day usage | iTerm2 |
-| 3 | Codex seven-day usage | Codex desktop (`com.openai.codex`, named ChatGPT on this Mac) |
+| 0 | All-core CPU usage | Focus or open Activity Monitor |
+| 1 | RAM in use | Focus or open Activity Monitor |
+| 2 | Claude five-hour and seven-day usage | Focus or open iTerm2 |
+| 3 | Codex seven-day usage | Focus or open Codex desktop (`com.openai.codex`, named ChatGPT on this Mac) |
+| 4 | All Mac inputs and an optional Teams meeting indicator | Mute or unmute all controllable inputs and sync Teams if available |
+| 5–7 | Black | Inactive |
 
 Graphs show the last 60 one-second samples on a fixed 0–100% scale. CPU needs a second reading. On macOS, `sysinfo` 0.37.2 counts active, wired, compressed-storage and speculative pages. RAM shows those bytes in decimal GB (10⁹ bytes) and as a percentage of physical memory. Activity Monitor can account for memory differently.
 
@@ -31,7 +33,23 @@ Live mode works with either or both feeds missing. Bars show percent **used** an
 
 **Codex.** Sign in to the Codex CLI with a supported account. Neo looks for `codex` on PATH, then the CLI bundled with ChatGPT.app. To override discovery, run `NEO_CODEX_PATH="/absolute/path with spaces/codex" ./target/release/neo --live`. Neo initializes [Codex app-server](https://developers.openai.com/codex/app-server/) over stdio and calls `account/rateLimits/read` about every five minutes, with retries on failure. The CLI may contact its service. Neo requests no generation.
 
-**Claude Code.** Neo never edits Claude settings. To opt in, install a stable copy of the release binary. Repeat the install after rebuilding.
+**Claude Code.** Sign in to the Claude CLI. Neo starts `claude --safe-mode` in a temporary pseudo-terminal and checks for the built-in [`/usage` command](https://code.claude.com/docs/en/commands) before submitting it once. It does this at startup, every 15 minutes, on wake if stale and shortly after resets. Neither Claude Code nor iTerm needs to stay open. The probe requests no model generation and leaves Claude settings alone.
+
+Run `cargo run --locked -- --claude-usage` to check the live percentages and reset times without USB or cached results. The probe uses your working directory and never accepts a [workspace trust prompt](https://code.claude.com/docs/en/security). To use a project already trusted by Claude, set this variable for both commands.
+
+```sh
+export NEO_CLAUDE_CWD="/absolute/path/to/trusted/project"
+./target/release/neo --claude-usage
+./target/release/neo --live
+```
+
+Set `NEO_CLAUDE_PATH` to the absolute CLI path if needed. For missing readings, run `claude --safe-mode` in the same directory and check `/usage` manually. Review any trust request yourself. Wait before retrying rate limits. Versions can change the English panel layout. The probe requests UTC and interprets resets to the displayed minute. Temporary failures preserve the previous readings until expiry.
+
+Both Claude sources store only percentages, resets and observation times in `~/Library/Caches/neo/claude.json` (directory 0700, file 0600). Set `NEO_CACHE_DIR` to the same absolute private directory in both environments to relocate it. An explicit 0% session without a timer shows 0% and `--` until a reset is reported. This reading expires after 30 minutes.
+
+### Optional Claude status line
+
+For extra updates after eligible Claude Code responses, install a stable helper copy. Repeat after rebuilding.
 
 ```sh
 cargo build --release --locked
@@ -67,12 +85,33 @@ Keep the other `statusLine` fields and replace only its `command` field with
 "command": "/bin/bash \"/Users/sashok/.local/lib/neo/status.bash\""
 ```
 
-Restart Claude Code. The [status line](https://code.claude.com/docs/en/statusline) may first supply limits after an eligible API response. Neo picks up changes automatically. Only usage percentages, reset timestamps and observation times go into `~/Library/Caches/neo/claude.json` (directory 0700, file 0600). To relocate it, set `NEO_CACHE_DIR` to the same absolute private directory in both environments.
+Restart Claude Code. Neo picks up [status line](https://code.claude.com/docs/en/statusline) updates automatically.
 
-**Rollback.** Restore the saved `statusLine` entry or remove the newly added field, then restart Claude Code. Optionally delete the helper and wrapper you installed under `~/.local/lib/neo/` and the dedicated Neo cache directory.
+**Rollback.** Restore the saved `statusLine` entry or remove the newly added field, then restart Claude Code. Optionally delete the installed helper and wrapper under `~/.local/lib/neo/`. Independent CLI polling continues to use the cache.
+
+## Microphone and Teams
+
+Key 4 changes Core Audio input mute for **all connected, controllable inputs**, even with Teams closed. It reads back each change. Unmute enables all supported inputs, including ones muted before you started Neo. Quitting Neo clears the mic key and leaves the audio settings as they are. A newly connected input is checked on the next poll. No device is changed automatically.
+
+| Display | Meaning and next press |
+|---|---|
+| Green Live | Press to mute |
+| Red Muted | All detected inputs report muted. Press to unmute |
+| Amber Mixed | Inputs or Teams disagree. Press to mute |
+| Amber Partial | An input lacks a working mute control. Press to unmute the supported inputs |
+| Teams | Only the meeting control is available. Red means muted, green means live |
+| N/A | No control is available |
+
+Run `./target/release/neo --doctor` to check each input. **Partial does not guarantee silence.** On this Mac the USB microphone accepted mute, but the Microsoft Teams Audio virtual driver reported success and stayed live. Check applications that use a virtual input separately. Neo never records audio or adjusts volume.
+
+The [Teams indicator](target/preview/teams.png) is absent when closed, gray **T** when idle, a lock when permission or state is unknown, red **T** when muted and green **T** when live. The lock applies only to Teams integration. Input mute still works. Changes made in Teams or on a headset update the display when visible to macOS. Only a physical press triggers changes across devices.
+
+To sync a Teams meeting, run `NEO_TEAMS_AX=1 ./target/release/neo --live`. In [System Settings → Privacy & Security → Accessibility](https://support.apple.com/guide/mac-help/allow-accessibility-apps-to-access-your-mac-mh43185/mac), allow the trusted launcher macOS identifies, such as iTerm2. This permission grants broad UI access. Neo uses NSWorkspace and NSRunningApplication to detect Teams (`com.microsoft.teams2`), then AXUIElement to verify one English microphone control and a leave button in the same meeting window. It presses only when the current state differs from the target and checks the result. Unrecognized or ambiguous windows disable meeting control. Neo never launches Teams or sends shortcuts. To disable sync, omit the flag and revoke the permission if no longer needed.
 
 ## Verify and troubleshoot
 
 - Run `cargo test --locked` for offline tests or `cargo test --locked --test claude` for the helper with a temporary cache.
-- If the Neo is unavailable, quit other deck controllers and reconnect the USB cable. Live mode retries automatically. If macOS asks for unexpected privileges, decline and use preview while investigating. No elevated access is required by design.
-- For a hardware smoke test, check upright labels, updating graphs, four blank inactive bottom keys, local time at a minute change and two orange LEDs. Press and hold each top key to check one activation per press. Touch points should do nothing. Unplug and reconnect, then sleep and wake the Mac. Confirm a full redraw each time.
+- If the Neo is unavailable, quit other deck controllers and reconnect the USB cable. Live mode retries automatically. Decline unexpected privilege requests and use preview while investigating.
+- Check upright labels, updating graphs, inactive keys 5–7 and touch points, a minute change and two orange LEDs. Hold each top key to check one activation per press. Confirm a full redraw after reconnect and wake.
+- Outside a call or recording, check both directions with Teams closed and compare `--doctor` before and after each press. With Teams open and Accessibility disabled, confirm the lock and that only inputs change.
+- Enable Teams sync, check idle, join a test meeting and switch to another app. Toggle both ways and check that Teams stays in the background. Compare its indicator after using the Teams button and a headset control. A hardware-only mute may leave Teams live. Leave and quit Teams to verify the indicator changes to gray and disappears.

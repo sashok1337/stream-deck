@@ -173,7 +173,7 @@ pub fn run(stop: Arc<AtomicBool>, limits: Arc<Mutex<Limits>>) {
         }
         let reset = current
             .codex
-            .map(|w| w.reset)
+            .and_then(|w| w.reset)
             .filter(|r| *r > now.timestamp());
         drop(current);
 

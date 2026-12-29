@@ -62,10 +62,11 @@ impl App {
 }
 
 #[derive(Default)]
-pub struct Buttons([bool; 4]);
+pub struct Buttons([bool; 5]);
 
 impl Buttons {
-    pub fn update(&mut self, report: &[bool], mut launch: impl FnMut(App)) {
+    /// Dispatch app launches and report the independent Teams key's rising edge.
+    pub fn update(&mut self, report: &[bool], mut launch: impl FnMut(App)) -> bool {
         let apps = [App::Monitor, App::Monitor, App::Terminal, App::Codex];
         for ((last, down), app) in self.0.iter_mut().zip(report).zip(apps) {
             if *down && !*last {
@@ -73,12 +74,27 @@ impl Buttons {
             }
             *last = *down;
         }
+        let down = report.get(4).copied().unwrap_or(false);
+        let pressed = down && !self.0[4];
+        self.0[4] = down;
+        pressed
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn teams_edge_ignores_hold_and_touch() {
+        let mut keys = Buttons::default();
+        let mut report = [false; 10];
+        report[4] = true;
+        assert!(keys.update(&report, |_| panic!()));
+        report[8] = true;
+        assert!(!keys.update(&report, |_| panic!()));
+        report[4] = false;
+        assert!(!keys.update(&report, |_| panic!()));
+    }
     #[test]
     fn only_rising_edges_on_top_row() {
         let mut buttons = Buttons::default();

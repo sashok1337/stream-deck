@@ -1,4 +1,7 @@
-use crate::model::{Claude, Window};
+use crate::{
+    claude_probe,
+    model::{Claude, Limits, Window},
+};
 use anyhow::{Context, Result, ensure};
 use chrono::Utc;
 use serde::Deserialize;
@@ -9,6 +12,10 @@ use std::{
     io::{self, Read},
     os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt},
     path::{Path, PathBuf},
+    sync::{
+        Mutex,
+        atomic::{AtomicBool, Ordering},
+    },
     thread,
     time::{Duration, Instant},
 };
@@ -49,7 +56,12 @@ fn load(dir: &Path) -> Result<Claude> {
     let now = Utc::now().timestamp();
     let window = |key: &str| {
         let w: Window = serde_json::from_value(value[key].clone()).ok()?;
-        Window::new(w.used, w.reset, w.observed_ms).filter(|w| w.current(now))
+        let w = match w.reset {
+            Some(time) => Window::new(w.used, time, w.observed_ms)?,
+            None if key == "five_hour" && w.used == 0. => Window::inactive_session(w.observed_ms),
+            None => return None,
+        };
+        w.current(now).then_some(w)
     };
     let data = Claude {
         five_hour: window("five_hour"),
@@ -101,10 +113,24 @@ fn merge(slot: &mut Option<Window>, incoming: Option<Window>) {
     // A delayed helper may finish last. For a tie, prefer the later reset
     // and then higher usage within that same limit window.
     if slot.is_none_or(|old| {
-        new.reset >= old.reset
+        // The terminal displays reset times with minute precision. A newer
+        // reading in the same minute can supplement an exact status-line time.
+        (new.reset >= old.reset
+            || !old.current(new.observed_ms / 1000)
+            || new
+                .reset
+                .zip(old.reset)
+                .is_some_and(|(n, o)| n % 60 == 0 && n / 60 == o / 60))
             && (new.observed_ms, new.reset, new.used) > (old.observed_ms, old.reset, old.used)
     }) {
-        *slot = Some(new);
+        let reset = slot
+            .filter(|old| {
+                old.reset
+                    .zip(new.reset)
+                    .is_some_and(|(o, n)| o / 60 == n / 60)
+            })
+            .map_or(new.reset, |old| old.reset.max(new.reset));
+        *slot = Some(Window { reset, ..new });
     }
 }
 
@@ -144,9 +170,104 @@ pub fn helper() -> Result<()> {
     Ok(())
 }
 
+const REFRESH: i64 = 15 * 60;
+const RESET_GRACE: i64 = 5;
+
+fn next_probe(last: i64, data: Claude) -> i64 {
+    [data.five_hour, data.seven_day]
+        .into_iter()
+        .flatten()
+        .filter_map(|w| w.reset.map(|reset| reset + RESET_GRACE))
+        .filter(|t| *t > last)
+        .fold(last + REFRESH, i64::min)
+}
+
+fn publish(limits: &Mutex<Limits>, data: Claude) {
+    let dest = &mut limits.lock().unwrap().claude;
+    merge(&mut dest.five_hour, data.five_hour);
+    merge(&mut dest.seven_day, data.seven_day);
+}
+
+pub fn monitor(stop: &AtomicBool, limits: &Mutex<Limits>) {
+    let mut last = None;
+    let mut previous = Utc::now().timestamp();
+    while !stop.load(Ordering::Relaxed) {
+        if let Ok(data) = read() {
+            publish(limits, data);
+        }
+        let now = Utc::now().timestamp();
+        let data = limits.lock().unwrap().claude;
+        // Use wall time so a missed deadline during sleep fires on wake.
+        let stale = [data.five_hour, data.seven_day]
+            .into_iter()
+            .flatten()
+            .any(|w| w.stale(now) || !w.current(now));
+        let woke = now - previous > 5;
+        if last.is_none_or(|t| {
+            now < t || now >= next_probe(t, data) || (woke && stale && now - t >= 60)
+        }) {
+            last = Some(now);
+            match claude_probe::probe(stop) {
+                Ok(fresh) => {
+                    publish(limits, fresh);
+                    if directory().and_then(|dir| save(&dir, fresh)).is_err() {
+                        eprintln!("Could not update private Claude cache. Using in-memory data.");
+                    }
+                }
+                Err(e) if !stop.load(Ordering::Relaxed) => {
+                    eprintln!("Claude usage unavailable: {e}")
+                }
+                Err(_) => return,
+            }
+        }
+        previous = Utc::now().timestamp();
+        thread::park_timeout(Duration::from_secs(1));
+    }
+}
+
+pub fn diagnose() -> Result<()> {
+    let stop = std::sync::Arc::new(AtomicBool::new(false));
+    let signal = stop.clone();
+    ctrlc::set_handler(move || signal.store(true, Ordering::Relaxed))?;
+    let data = claude_probe::probe(&stop)?;
+    for (name, window) in [("Session", data.five_hour), ("Week", data.seven_day)] {
+        if let Some(w) = window {
+            let Some(time) = w.reset else {
+                println!("{name}: {}% used, no reset reported", w.used);
+                continue;
+            };
+            let reset = chrono::DateTime::from_timestamp(time, 0).context("invalid reset")?;
+            println!(
+                "{name}: {}% used, resets {}",
+                w.used,
+                reset.with_timezone(&chrono::Local).format("%F %R %Z")
+            );
+        } else {
+            println!("{name}: unavailable");
+        }
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn polling_honors_both_resets_and_keeps_previous_observations() {
+        let data = Claude {
+            five_hour: Window::new(1., 1200, 1_000_000),
+            seven_day: Window::new(3., 1300, 1_000_000),
+        };
+        assert_eq!(next_probe(1000, Claude::default()), 1900);
+        assert_eq!(next_probe(1000, data), 1205);
+        assert_eq!(next_probe(1205, data), 1305);
+        assert_eq!(next_probe(1305, data), 2205);
+        let limits = Mutex::new(Limits::default());
+        publish(&limits, data);
+        publish(&limits, Claude::default());
+        assert_eq!(limits.lock().unwrap().claude, data);
+    }
 
     #[test]
     fn rejects_bad_values_per_window() {

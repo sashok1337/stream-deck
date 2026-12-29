@@ -1,4 +1,6 @@
+mod audio;
 mod claude;
+mod claude_probe;
 mod codex;
 mod device;
 mod input;
@@ -6,11 +8,23 @@ mod live;
 mod model;
 mod preview;
 mod render;
+mod teams;
+mod teams_native;
 
 use input::App;
 
 fn doctor() {
     device::diagnose();
+    audio::diagnose();
+    println!(
+        "Claude CLI: {}",
+        if claude_probe::cli().is_some() {
+            "found"
+        } else {
+            "unavailable"
+        }
+    );
+    teams_native::diagnose(teams::enabled());
     for app in [App::Monitor, App::Terminal, App::Codex] {
         app.diagnose();
     }
@@ -32,7 +46,7 @@ fn doctor() {
     );
 }
 
-const USAGE: &str = "Usage: neo --preview | --doctor | --live | claude-status";
+const USAGE: &str = "Usage: neo --preview | --doctor | --live | --claude-usage | claude-status";
 fn main() -> anyhow::Result<()> {
     let args: Vec<_> = std::env::args().skip(1).collect();
     anyhow::ensure!(args.len() == 1, USAGE);
@@ -40,6 +54,7 @@ fn main() -> anyhow::Result<()> {
         "--preview" => preview::export()?,
         "--doctor" => doctor(),
         "--live" => live::run()?,
+        "--claude-usage" => claude::diagnose()?,
         "claude-status" => claude::helper()?,
         "--help" | "-h" => println!("{USAGE}"),
         _ => anyhow::bail!(USAGE),
