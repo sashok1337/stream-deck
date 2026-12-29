@@ -1,0 +1,12 @@
+{
+  "rateLimits": {
+    "limitId": "other",
+    "secondary": {"usedPercent": 30, "windowDurationMins": 10080, "resetsAt": 2000000000}
+  },
+  "rateLimitsByLimitId": {
+    "other": {
+      "limitId": "other",
+      "primary": {"usedPercent": 77, "windowDurationMins": 10080, "resetsAt": 2000000000}
+    }
+  }
+}

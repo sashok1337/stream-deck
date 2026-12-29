@@ -1,0 +1,310 @@
+use crate::model::{Limits, Window};
+use anyhow::{Result, bail, ensure};
+use chrono::Utc;
+use serde_json::{Value, json};
+use std::{
+    env,
+    io::{BufRead, BufReader, ErrorKind, Read, Write},
+    os::{fd::AsRawFd, unix::fs::PermissionsExt},
+    path::PathBuf,
+    process::{Command, Stdio},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, Ordering},
+    },
+    thread,
+    time::{Duration, Instant},
+};
+
+const INTERVAL: i64 = 300;
+const TIMEOUT: Duration = Duration::from_secs(20);
+
+pub fn cli() -> Option<PathBuf> {
+    let executable = |path: &PathBuf| {
+        path.is_absolute()
+            && path
+                .metadata()
+                .is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
+    };
+    if let Some(path) = env::var_os("NEO_CODEX_PATH") {
+        return Some(PathBuf::from(path)).filter(executable);
+    }
+    let bundled =
+        "/Applications/ChatGPT.app/Contents/Resources/codex-cli/CodexCLI.app/Contents/MacOS/codex";
+    env::split_paths(&env::var_os("PATH").unwrap_or_default())
+        .map(|dir| dir.join("codex"))
+        .chain([PathBuf::from(bundled)])
+        .find(executable)
+}
+
+fn weekly(result: &Value, observed_ms: i64) -> Option<Window> {
+    let snapshot = result["rateLimitsByLimitId"]
+        .get("codex")
+        .filter(|v| !v.is_null())
+        .unwrap_or(&result["rateLimits"]);
+    if !snapshot["limitId"].is_null() && snapshot["limitId"] != "codex" {
+        return None;
+    }
+    ["primary", "secondary"].into_iter().find_map(|name| {
+        let w = &snapshot[name];
+        if w["windowDurationMins"] != 10080 {
+            return None;
+        }
+        Window::new(
+            w["usedPercent"].as_f64()?,
+            w["resetsAt"].as_i64()?,
+            observed_ms,
+        )
+    })
+}
+
+// Newline-delimited JSON-RPC. A single deadline covers the handshake and read,
+// including an endless stream of unrelated notifications or a partial line.
+fn exchange(
+    mut input: impl Write,
+    output: impl Read,
+    stop: &AtomicBool,
+    timeout: Duration,
+) -> Result<Value> {
+    let deadline = Instant::now() + timeout;
+    let client = json!({"name":"neo","title":"Neo","version":env!("CARGO_PKG_VERSION")});
+    writeln!(
+        input,
+        "{}",
+        json!({"id":1,"method":"initialize","params":{"clientInfo":client}})
+    )?;
+    let mut reader = BufReader::new(output);
+    let mut line = Vec::new();
+    let mut expected = 1;
+    const MAX_LINE: usize = 1024 * 1024;
+    loop {
+        input.flush()?;
+        ensure!(
+            !stop.load(Ordering::Relaxed) && Instant::now() < deadline,
+            "Codex read cancelled or timed out"
+        );
+        ensure!(line.len() < MAX_LINE, "Codex response too large");
+        match reader
+            .by_ref()
+            .take((MAX_LINE - line.len()) as u64)
+            .read_until(b'\n', &mut line)
+        {
+            Ok(0) => bail!("Codex exited"),
+            Ok(_) if line.last() != Some(&b'\n') => continue,
+            Err(e) if e.kind() == ErrorKind::WouldBlock => {
+                thread::sleep(Duration::from_millis(40));
+                continue;
+            }
+            Err(e) => return Err(e.into()),
+            Ok(_) => {}
+        }
+        let message: Value = serde_json::from_slice(&line)?;
+        line.clear();
+        if message.get("method").is_some() || message["id"] != expected {
+            continue;
+        }
+        ensure!(
+            message.get("error").is_none() && message["result"].is_object(),
+            "Codex request failed"
+        );
+        if expected == 2 {
+            return Ok(message["result"].clone());
+        }
+        writeln!(input, "{}", json!({"method":"initialized","params":{}}))?;
+        writeln!(
+            input,
+            "{}",
+            json!({"id":2,"method":"account/rateLimits/read"})
+        )?;
+        expected = 2;
+    }
+}
+
+fn query(command: &mut Command, stop: &AtomicBool, timeout: Duration) -> Result<Value> {
+    let mut child = command
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()?;
+    let input = child.stdin.take().expect("piped stdin");
+    let output = child.stdout.take().expect("piped stdout");
+    // SAFETY: the descriptor belongs to this live, read-only pipe. This lets
+    // the worker check cancellation without leaving a blocked reader thread.
+    let result =
+        if unsafe { libc::fcntl(output.as_raw_fd(), libc::F_SETFL, libc::O_NONBLOCK) } == -1 {
+            Err(std::io::Error::last_os_error().into())
+        } else {
+            exchange(input, output, stop, timeout)
+        };
+    // Closing stdin requests a clean shutdown. Reap even on protocol errors.
+    for _ in 0..10 {
+        if matches!(child.try_wait(), Ok(Some(_))) {
+            return result;
+        }
+        thread::sleep(Duration::from_millis(20));
+    }
+    let _ = child.kill();
+    child.wait()?;
+    result
+}
+
+pub fn run(stop: Arc<AtomicBool>, limits: Arc<Mutex<Limits>>) {
+    let mut retry = 30;
+    let mut warned = false;
+    let mut connected = false;
+    while !stop.load(Ordering::Relaxed) {
+        let response = cli().and_then(|path| {
+            query(
+                Command::new(path).args(["app-server", "--listen", "stdio://"]),
+                &stop,
+                TIMEOUT,
+            )
+            .ok()
+        });
+        if stop.load(Ordering::Relaxed) {
+            break;
+        }
+        let now = Utc::now();
+        let mut current = limits.lock().unwrap();
+        // Keep a previous observation through transient failures, never
+        // through a successful response with no weekly quota.
+        if let Some(result) = &response {
+            current.codex = weekly(result, now.timestamp_millis());
+        }
+        let reset = current
+            .codex
+            .map(|w| w.reset)
+            .filter(|r| *r > now.timestamp());
+        drop(current);
+
+        let wait = if response.is_some() && reset.is_some() {
+            if !connected || warned {
+                eprintln!("Codex weekly limit received.");
+                connected = true;
+            }
+            retry = 30;
+            warned = false;
+            INTERVAL
+        } else {
+            if !warned {
+                eprintln!(
+                    "Codex weekly limit unavailable. Check CLI, sign-in and connection. Retrying."
+                );
+                warned = true;
+            }
+            let delay = retry;
+            retry = (retry * 2).min(900);
+            delay
+        };
+        let next = (now.timestamp() + wait).min(reset.unwrap_or(i64::MAX));
+        while !stop.load(Ordering::Relaxed) && Utc::now().timestamp() < next {
+            thread::sleep(Duration::from_millis(250));
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    const PRIMARY: &str = include_str!("../tests/fixtures/codex-primary.json");
+    const SECONDARY: &str = include_str!("../tests/fixtures/codex-secondary.json");
+    const UNRELATED: &str = include_str!("../tests/fixtures/codex-unrelated.json");
+    const OBS: i64 = 1_999_800_000_000;
+
+    #[test]
+    fn selects_only_codex_week() {
+        for (fixture, used) in [
+            (PRIMARY, Some(38.)),
+            (SECONDARY, Some(0.)),
+            (UNRELATED, None),
+        ] {
+            let result = serde_json::from_str(fixture).unwrap();
+            assert_eq!(
+                weekly(&result, OBS),
+                used.and_then(|v| Window::new(v, 2_000_000_000, OBS))
+            );
+        }
+        let mut result: Value = serde_json::from_str(PRIMARY).unwrap();
+        result["rateLimitsByLimitId"]["codex"]["primary"]["windowDurationMins"] = json!(300);
+        assert!(weekly(&result, OBS).is_none());
+    }
+
+    #[test]
+    fn rejects_invalid_and_expired_data() {
+        let mut result: Value = serde_json::from_str(SECONDARY).unwrap();
+        assert!(weekly(&result, 2_000_000_000_000).is_none());
+        for v in [json!(-1), json!(101), Value::Null, json!("38")] {
+            result["rateLimits"]["secondary"]["usedPercent"] = v;
+            assert!(weekly(&result, OBS).is_none());
+        }
+        result["rateLimits"]["secondary"]["usedPercent"] = json!(100);
+        result["rateLimits"]["secondary"]["resetsAt"] = Value::Null;
+        assert!(weekly(&result, OBS).is_none());
+    }
+
+    #[test]
+    fn handshake_then_quota_only() {
+        let server = br#"{"method":"notification"}
+{"id":1,"result":{}}
+{"id":10,"result":{}}
+{"method":"account/rateLimits/updated","params":{}}
+{"id":2,"result":{"rateLimits":{}}}
+"#;
+        let mut sent = Vec::new();
+        let reply = exchange(
+            &mut sent,
+            server.as_slice(),
+            &AtomicBool::new(false),
+            TIMEOUT,
+        )
+        .unwrap();
+        assert_eq!(reply, json!({"rateLimits":{}}));
+        let sent: Vec<Value> = sent
+            .as_slice()
+            .lines()
+            .map(|line| serde_json::from_str(&line.unwrap()).unwrap())
+            .collect();
+        assert_eq!(sent.len(), 3);
+        assert_eq!(sent[0]["method"], "initialize");
+        assert_eq!(sent[1]["method"], "initialized");
+        assert_eq!(sent[2]["method"], "account/rateLimits/read");
+    }
+
+    #[test]
+    fn sign_in_error_stops_exchange() {
+        let mut sent = Vec::new();
+        let server = b"{\"id\":1,\"error\":{}}\n";
+        assert!(
+            exchange(
+                &mut sent,
+                server.as_slice(),
+                &AtomicBool::new(false),
+                TIMEOUT
+            )
+            .is_err()
+        );
+        assert_eq!(sent.as_slice().lines().count(), 1);
+    }
+
+    #[test]
+    fn early_exit_and_cancellation_stop_exchange() {
+        let stop = AtomicBool::new(false);
+        assert!(query(&mut Command::new("/usr/bin/true"), &stop, TIMEOUT).is_err());
+        stop.store(true, Ordering::Relaxed);
+        assert!(exchange(Vec::new(), &b"{}"[..], &stop, TIMEOUT).is_err());
+    }
+
+    #[test]
+    fn times_out_and_reaps_unresponsive_process() {
+        let start = Instant::now();
+        assert!(
+            query(
+                Command::new("/bin/sleep").arg("30"),
+                &AtomicBool::new(false),
+                Duration::from_millis(60)
+            )
+            .is_err()
+        );
+        assert!(start.elapsed() < Duration::from_secs(5));
+    }
+}
