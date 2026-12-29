@@ -32,7 +32,13 @@ pub fn cli() -> Option<PathBuf> {
         .find(executable)
 }
 
-pub fn probe(stop: &AtomicBool) -> Result<Claude> {
+#[derive(Debug, Default)]
+pub struct Probe {
+    pub limits: Claude,
+    pub retry_at: Option<i64>,
+}
+
+pub fn probe(stop: &AtomicBool) -> Result<Probe> {
     let mut cmd = CommandBuilder::new(cli().context("Claude CLI unavailable")?);
     cmd.args([
         "--safe-mode",
@@ -105,7 +111,7 @@ impl Drop for Session {
     }
 }
 
-fn run(cmd: CommandBuilder, stop: &AtomicBool, timeout: Duration) -> Result<Claude> {
+fn run(cmd: CommandBuilder, stop: &AtomicBool, timeout: Duration) -> Result<Probe> {
     // Rust drops locals in reverse declaration order. On Darwin every PTY
     // handle must close before waiting for a child draining terminal output.
     let child;
@@ -147,12 +153,13 @@ fn exchange(
     mut writer: impl Write,
     stop: &AtomicBool,
     timeout: Duration,
-) -> Result<Claude> {
+) -> Result<Probe> {
     let mut parser = vt100::Parser::new(ROWS, COLS, 0);
     let deadline = Instant::now() + timeout;
     let mut typed = false;
     let mut submitted = false;
     let mut partial = None;
+    let mut received = Utc::now();
     let mut buffer = [0; 16384];
     loop {
         ensure!(!stop.load(Ordering::Relaxed), "Claude probe cancelled");
@@ -175,6 +182,7 @@ fn exchange(
         let eof = match reader.read(&mut buffer) {
             Ok(0) => true,
             Ok(n) => {
+                received = Utc::now();
                 parser.process(&buffer[..n]);
                 false
             }
@@ -190,14 +198,17 @@ fn exchange(
         let screen = parser.screen().contents().to_lowercase();
         check_errors(&screen)?;
         if submitted {
-            let limits = parse(&screen, Utc::now());
-            if limits != Claude::default() {
+            // A partial screen can straddle a minute while waiting for the
+            // second row. Interpret it at receipt, not at each idle tick.
+            let probe = parse_panel(&screen, received);
+            let limits = probe.limits;
+            if limits != Claude::default() || probe.retry_at.is_some() {
                 let since = partial.get_or_insert_with(Instant::now);
                 if eof
                     || (limits.five_hour.is_some() && limits.seven_day.is_some())
                     || since.elapsed() > Duration::from_millis(800)
                 {
-                    return Ok(limits);
+                    return Ok(probe);
                 }
             } else {
                 partial = None;
@@ -302,11 +313,12 @@ fn percentage(line: &str) -> Option<(f64, bool)> {
     }
 }
 
-fn parse(screen: &str, now: DateTime<Utc>) -> Claude {
-    let mut limits = Claude::default();
+fn parse_panel(screen: &str, now: DateTime<Utc>) -> Probe {
+    let mut probe = Probe::default();
     if screen.contains("refreshing") || screen.contains("loading usage") {
-        return limits;
+        return probe;
     }
+    let limits = &mut probe.limits;
     let mut lines = screen
         .lines()
         .map(|l| l.trim_matches([' ', '│', '┃', '|', ':']))
@@ -345,16 +357,23 @@ fn parse(screen: &str, now: DateTime<Utc>) -> Claude {
             .split_once("reset")
             .map(|(_, s)| s)
             .or_else(|| next.strip_prefix("reset"));
-        if let Some(at) = reset.and_then(|s| reset_time(s.trim_start_matches('s'), now, days)) {
-            *slot = Window::new(used, at, now.timestamp_millis());
+        match reset.and_then(|s| reset_time(s.trim_start_matches('s'), now, days)) {
+            Some(Reset::Upcoming(at)) => *slot = Window::new(used, at, now.timestamp_millis()),
+            Some(Reset::CurrentMinute) => probe.retry_at = Some((now.timestamp() / 60 + 1) * 60),
+            None => {}
         }
     }
-    limits
+    probe
+}
+
+enum Reset {
+    Upcoming(i64),
+    CurrentMinute,
 }
 
 // Force the child to render in UTC. Match only dates in the upcoming
 // window, so omitted years, midnight and the December rollover need no guess.
-fn reset_time(text: &str, now: DateTime<Utc>, days: u64) -> Option<i64> {
+fn reset_time(text: &str, now: DateTime<Utc>, days: u64) -> Option<Reset> {
     let text = text
         .split('·')
         .next()?
@@ -385,9 +404,6 @@ fn reset_time(text: &str, now: DateTime<Utc>, days: u64) -> Option<i64> {
     for offset in 0..=days {
         let d = now.date_naive().checked_add_days(Days::new(offset))?;
         let at = d.and_time(time).and_utc();
-        if at <= now {
-            continue;
-        }
         let matches = if date.is_empty() || date == "today" {
             offset == 0 || (date.is_empty() && offset == 1)
         } else if date == "tomorrow" {
@@ -397,8 +413,16 @@ fn reset_time(text: &str, now: DateTime<Utc>, days: u64) -> Option<i64> {
                 .iter()
                 .any(|fmt| d.format(fmt).to_string().to_lowercase() == date)
         };
-        if matches && (at - now).num_minutes() <= if days == 1 { 300 } else { 10080 } {
-            return Some(at.timestamp());
+        if !matches {
+            continue;
+        }
+        // A weekday with minute precision can mean the end of the current
+        // week OR the beginning of the next. Never carry old usage forward.
+        if at <= now && (now - at).num_seconds() < 60 {
+            return Some(Reset::CurrentMinute);
+        }
+        if at > now && (at - now).num_minutes() <= if days == 1 { 300 } else { 10080 } {
+            return Some(Reset::Upcoming(at.timestamp()));
         }
     }
     None
@@ -408,6 +432,35 @@ fn reset_time(text: &str, now: DateTime<Utc>, days: u64) -> Option<i64> {
 mod tests {
     use super::*;
     use chrono::TimeZone;
+
+    fn parse(screen: &str, now: DateTime<Utc>) -> Claude {
+        parse_panel(screen, now).limits
+    }
+
+    #[test]
+    fn ambiguous_weekday_waits_for_the_next_minute_and_keeps_the_session() {
+        let reset = at(1, 1, 18, 2); // Friday
+        let panel =
+            "current session\n16% used\nresets 19:00\ncurrent week\n93% used\nresets friday 18:02";
+        for seconds in [0, 5, 59] {
+            let probe = parse_panel(panel, reset + chrono::Duration::seconds(seconds));
+            assert_eq!(probe.limits.five_hour.unwrap().used, 16.);
+            assert!(probe.limits.seven_day.is_none());
+            assert_eq!(probe.retry_at, Some(reset.timestamp() + 60));
+        }
+        let next = parse_panel(
+            &panel.replace("93%", "1%"),
+            reset + chrono::Duration::minutes(1),
+        );
+        assert_eq!(next.retry_at, None);
+        let week = next.limits.seven_day.unwrap();
+        assert_eq!(week.reset, Some(reset.timestamp() + 7 * 86400));
+        assert_eq!(week.used, 1.);
+        // An explicit future calendar date is not ambiguous.
+        let dated = parse_panel(&panel.replace("friday", "jan 8"), reset);
+        assert!(dated.limits.seven_day.is_some());
+        assert!(dated.retry_at.is_none());
+    }
 
     fn at(month: u32, day: u32, hour: u32, min: u32) -> DateTime<Utc> {
         Utc.with_ymd_and_hms(
@@ -567,7 +620,8 @@ mod tests {
             &AtomicBool::new(false),
             Duration::from_secs(3),
         )
-        .unwrap();
+        .unwrap()
+        .limits;
         assert_eq!(limits.five_hour.unwrap().used, 16.);
         assert_eq!(limits.seven_day.unwrap().used, 92.);
         assert_reaped(&dir);

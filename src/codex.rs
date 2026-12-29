@@ -5,9 +5,12 @@ use serde_json::{Value, json};
 use std::{
     env,
     io::{BufRead, BufReader, ErrorKind, Read, Write},
-    os::{fd::AsRawFd, unix::fs::PermissionsExt},
+    os::{
+        fd::AsRawFd,
+        unix::{fs::PermissionsExt, process::CommandExt},
+    },
     path::PathBuf,
-    process::{Command, Stdio},
+    process::{Child, Command, Stdio},
     sync::{
         Arc, Mutex,
         atomic::{AtomicBool, Ordering},
@@ -123,32 +126,41 @@ fn exchange(
     }
 }
 
+// A custom CLI path can be a launcher. Keep the leader unreaped until after
+// signalling the whole group, even when the launcher exits before its child.
+struct Server(Child);
+
+impl Drop for Server {
+    fn drop(&mut self) {
+        // Closing the pipes first gives app-server a chance to exit cleanly.
+        thread::sleep(Duration::from_millis(200));
+        let pid = self.0.id() as libc::pid_t;
+        // SAFETY: process_group(0) isolated this group and the unreaped
+        // leader's PID cannot have been reused. Never signal our own group.
+        if pid > 1 && unsafe { libc::killpg(pid, libc::SIGKILL) } != 0 {
+            let _ = self.0.kill();
+        }
+        let _ = self.0.wait();
+    }
+}
+
 fn query(command: &mut Command, stop: &AtomicBool, timeout: Duration) -> Result<Value> {
-    let mut child = command
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .spawn()?;
-    let input = child.stdin.take().expect("piped stdin");
-    let output = child.stdout.take().expect("piped stdout");
+    let mut child = Server(
+        command
+            .process_group(0)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()?,
+    );
+    let input = child.0.stdin.take().expect("piped stdin");
+    let output = child.0.stdout.take().expect("piped stdout");
     // SAFETY: the descriptor belongs to this live, read-only pipe. This lets
     // the worker check cancellation without leaving a blocked reader thread.
-    let result =
-        if unsafe { libc::fcntl(output.as_raw_fd(), libc::F_SETFL, libc::O_NONBLOCK) } == -1 {
-            Err(std::io::Error::last_os_error().into())
-        } else {
-            exchange(input, output, stop, timeout)
-        };
-    // Closing stdin requests a clean shutdown. Reap even on protocol errors.
-    for _ in 0..10 {
-        if matches!(child.try_wait(), Ok(Some(_))) {
-            return result;
-        }
-        thread::sleep(Duration::from_millis(20));
+    if unsafe { libc::fcntl(output.as_raw_fd(), libc::F_SETFL, libc::O_NONBLOCK) } == -1 {
+        return Err(std::io::Error::last_os_error().into());
     }
-    let _ = child.kill();
-    child.wait()?;
-    result
+    exchange(input, output, stop, timeout)
 }
 
 // One schedule per completed account read. A global reset can bring forward
@@ -368,6 +380,41 @@ mod tests {
         assert!(query(&mut Command::new("/usr/bin/true"), &stop, TIMEOUT).is_err());
         stop.store(true, Ordering::Relaxed);
         assert!(exchange(Vec::new(), &b"{}"[..], &stop, TIMEOUT).is_err());
+    }
+
+    #[test]
+    fn timeout_cleans_up_descendant_even_when_launcher_exits_first() {
+        let root = tempfile::tempdir().unwrap();
+        let mut launcher = Command::new("/bin/sh");
+        launcher.current_dir(root.path()).args([
+            "-c",
+            "trap '' TERM HUP; /bin/sleep 8 & echo $! > pid; exit 0",
+        ]);
+        assert!(
+            query(
+                &mut launcher,
+                &AtomicBool::new(false),
+                Duration::from_millis(500)
+            )
+            .is_err()
+        );
+        let pid = std::fs::read_to_string(root.path().join("pid"))
+            .unwrap()
+            .trim()
+            .parse::<i32>()
+            .unwrap();
+        assert!(pid > 1);
+        // Allow launchd time to reap the orphaned grandchild.
+        for _ in 0..100 {
+            // SAFETY: signal 0 only queries this fixture process's existence.
+            if unsafe { libc::kill(pid, 0) } == -1
+                && std::io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH)
+            {
+                return;
+            }
+            thread::sleep(Duration::from_millis(10));
+        }
+        panic!("Codex launcher left its descendant running");
     }
 
     #[test]

@@ -57,32 +57,36 @@ impl Default for Reading {
 #[derive(Debug, PartialEq, Eq)]
 struct Plan {
     mute: bool,
-    set_inputs: bool,
     toggle_teams: bool,
 }
 
 impl Reading {
-    // When controls disagree the first press always mutes. Never infer
-    // permission to unmute a live meeting from a partially muted setup.
+    fn sample(enabled: bool) -> Self {
+        Self {
+            state: native::state(enabled),
+            generation: native::generation(),
+            inputs: audio::state(),
+            devices: audio::generation(),
+        }
+    }
+
+    // The key shows Core Audio alone. Teams may follow the requested
+    // direction, but must never reverse it or make an N/A key actionable.
     fn plan(self) -> Option<Plan> {
-        let mute = matches!(self.inputs, Inputs::Live | Inputs::Mixed) || self.state == State::Live;
-        let set_inputs = match self.inputs {
-            Inputs::Unavailable => false,
-            Inputs::Live | Inputs::Mixed => mute,
-            Inputs::Muted | Inputs::PartialMuted => !mute,
+        let mute = match self.inputs {
+            Inputs::Unavailable => return None,
+            Inputs::Live | Inputs::Mixed => true,
+            Inputs::Muted | Inputs::PartialMuted => false,
         };
         let toggle_teams = matches!(
             (mute, self.state),
             (true, State::Live) | (false, State::Muted)
         );
-        (set_inputs || toggle_teams).then_some(Plan {
-            mute,
-            set_inputs,
-            toggle_teams,
-        })
+        Some(Plan { mute, toggle_teams })
     }
 }
 
+#[derive(Clone, Copy)]
 pub struct Press(Reading, SystemTime);
 
 pub struct Controller {
@@ -141,48 +145,71 @@ impl Gate {
             && shown == actual
             && when.elapsed().is_ok_and(|d| d < Duration::from_secs(1))
     }
+
+    fn dispatch(
+        &mut self,
+        controller: &Controller,
+        press: Press,
+        actual: Reading,
+        refresh: impl FnOnce() -> Reading,
+        set_inputs: impl FnOnce(Inputs, bool) -> bool,
+        toggle: impl FnOnce(State) -> bool,
+    ) {
+        let Some(plan) = actual.plan() else { return };
+        if !self.accept(press, actual) {
+            return;
+        }
+        // The worker may have waited for a press after sampling. Recheck
+        // both generations, the states and the age after the AX scan.
+        if !plan.mute {
+            let fresh = refresh();
+            if !self.accept(press, fresh) {
+                *controller.reading.lock().unwrap() = fresh;
+                eprintln!("Microphone or meeting changed, or press expired. Unmute cancelled.");
+                return;
+            }
+        }
+        *controller.reading.lock().unwrap() = Reading::default();
+        if !set_inputs(actual.inputs, plan.mute) {
+            eprintln!("Could not confirm all microphone controls. Check --doctor.");
+            if !plan.mute {
+                return;
+            }
+        }
+        if plan.toggle_teams {
+            if toggle(actual.state) {
+                self.pending = Some((actual, Instant::now() + Duration::from_secs(3)));
+            } else {
+                eprintln!("Teams control unavailable or changed. No retry.");
+            }
+        }
+    }
 }
 
 pub fn run(controller: &Controller, rx: Receiver<Press>, stop: &AtomicBool) {
     let enabled = enabled();
     let mut gate = Gate::default();
     while !stop.load(Ordering::Relaxed) {
-        let state = native::state(enabled);
-        let actual = Reading {
-            state,
-            generation: native::generation(),
-            inputs: audio::state(),
-            devices: audio::generation(),
-        };
+        let actual = Reading::sample(enabled);
         *controller.reading.lock().unwrap() = gate.update(actual, Instant::now());
         let delay = if gate.pending.is_some() { 100 } else { 400 };
         if let Ok(press) = rx.recv_timeout(Duration::from_millis(delay))
             && !stop.load(Ordering::Relaxed)
-            && gate.accept(press, actual)
-            && let Some(plan) = actual.plan()
         {
-            // Only a physical press triggers writes. Outside changes are
-            // reflected on the display without propagating an unmute.
-            if !plan.mute
-                && (native::state(enabled) != state || native::generation() != actual.generation)
-            {
-                eprintln!("Meeting state changed. Unmute cancelled.");
-                continue;
-            }
-            *controller.reading.lock().unwrap() = Reading::default();
-            if plan.set_inputs && !audio::set(actual.inputs, plan.mute) {
-                eprintln!("Could not confirm all microphone controls. Check --doctor.");
-                if !plan.mute {
-                    continue;
-                }
-            }
-            if enabled && plan.toggle_teams {
-                if native::toggle(state) {
-                    gate.pending = Some((actual, Instant::now() + Duration::from_secs(3)));
-                } else {
-                    eprintln!("Teams control unavailable or changed. No retry.");
-                }
-            }
+            gate.dispatch(
+                controller,
+                press,
+                actual,
+                || Reading::sample(enabled),
+                |inputs, mute| !stop.load(Ordering::Relaxed) && audio::set(inputs, mute),
+                |state| {
+                    enabled
+                        && native::toggle(state, || {
+                            !stop.load(Ordering::Relaxed)
+                                && (state == State::Live || audio::still_live())
+                        })
+                },
+            );
         }
     }
 }
@@ -193,6 +220,7 @@ mod tests {
     fn reading(state: State) -> Reading {
         Reading {
             state,
+            inputs: Inputs::Muted,
             generation: 1,
             ..Reading::default()
         }
@@ -214,7 +242,6 @@ mod tests {
                     r.plan(),
                     Some(Plan {
                         mute,
-                        set_inputs: true,
                         toggle_teams: false
                     })
                 );
@@ -223,38 +250,108 @@ mod tests {
     }
     #[test]
     fn sync_teams_without_flipping_a_control_already_at_target() {
-        for (inputs, state, mute, set_inputs, toggle_teams) in [
-            (Inputs::Live, State::Live, true, true, true),
-            (Inputs::Muted, State::Muted, false, true, true),
-            (Inputs::Live, State::Muted, true, true, false),
-            (Inputs::Muted, State::Live, true, false, true),
-            (Inputs::Mixed, State::Muted, true, true, false),
+        for (inputs, state, mute, toggle_teams) in [
+            (Inputs::Live, State::Live, true, true),
+            (Inputs::Muted, State::Muted, false, true),
+            (Inputs::Live, State::Muted, true, false),
+            (Inputs::Muted, State::Live, false, false),
+            (Inputs::Mixed, State::Muted, true, false),
+            (Inputs::Mixed, State::Live, true, true),
+            (Inputs::PartialMuted, State::Live, false, false),
+            (Inputs::PartialMuted, State::Muted, false, true),
         ] {
             let r = Reading {
                 inputs,
                 ..reading(state)
             };
-            assert_eq!(
-                r.plan(),
-                Some(Plan {
-                    mute,
-                    set_inputs,
-                    toggle_teams
-                })
-            );
+            assert_eq!(r.plan(), Some(Plan { mute, toggle_teams }));
         }
     }
     #[test]
     fn disabled_states_do_not_queue_and_active_presses_are_bounded() {
         let (ctl, rx) = Controller::new();
-        for state in [State::Idle, State::Closed, State::Unknown] {
-            ctl.press(reading(state));
+        for state in [
+            State::Idle,
+            State::Closed,
+            State::Unknown,
+            State::Muted,
+            State::Live,
+        ] {
+            let unavailable = Reading {
+                inputs: Inputs::Unavailable,
+                ..reading(state)
+            };
+            assert_eq!(unavailable.plan(), None);
+            ctl.press(unavailable);
         }
         assert!(rx.try_recv().is_err());
         for _ in 0..10 {
             ctl.press(reading(State::Muted));
         }
         assert_eq!(rx.try_iter().count(), 1);
+    }
+
+    #[test]
+    fn changes_during_wait_cancel_unmute_before_either_write() {
+        let (ctl, rx) = Controller::new();
+        let muted = reading(State::Muted);
+        for fresh in [
+            Reading {
+                inputs: Inputs::Live,
+                devices: 1,
+                ..muted
+            },
+            Reading {
+                devices: 1,
+                ..muted
+            },
+            Reading {
+                generation: 2,
+                ..muted
+            },
+            Reading {
+                state: State::Live,
+                ..muted
+            },
+        ] {
+            ctl.press(muted);
+            Gate::default().dispatch(
+                &ctl,
+                rx.try_recv().unwrap(),
+                muted,
+                || fresh,
+                |_, _| panic!("stale press wrote to HAL"),
+                |_| panic!("stale press toggled Teams"),
+            );
+            assert_eq!(*ctl.reading.lock().unwrap(), fresh);
+        }
+    }
+
+    #[test]
+    fn only_a_confirmed_input_unmute_can_unmute_teams() {
+        let (ctl, rx) = Controller::new();
+        let muted = reading(State::Muted);
+        for confirmed in [false, true] {
+            let mut gate = Gate::default();
+            ctl.press(muted);
+            gate.dispatch(
+                &ctl,
+                rx.try_recv().unwrap(),
+                muted,
+                || muted,
+                |inputs, mute| {
+                    assert_eq!(inputs, Inputs::Muted);
+                    assert!(!mute);
+                    confirmed
+                },
+                |state| {
+                    assert!(confirmed);
+                    assert_eq!(state, State::Muted);
+                    true
+                },
+            );
+            assert_eq!(gate.pending.is_some(), confirmed);
+        }
     }
     #[test]
     fn confirm_once_reject_stale_wrong_target_and_changed_state() {

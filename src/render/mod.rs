@@ -1,3 +1,5 @@
+mod meeting;
+pub use meeting::{meeting, reminder};
 mod codex;
 mod mic;
 pub use codex::CodexKey;
@@ -79,6 +81,7 @@ fn meter(fonts: &Fonts, heading: &str, value: &str, history: &History, height: u
     img
 }
 
+#[derive(PartialEq)]
 struct Bar {
     used: f64,
     percent: String,
@@ -130,13 +133,13 @@ impl Bar {
     }
 }
 
-fn claude(fonts: &Fonts, limits: Limits, now: i64) -> RgbImage {
+fn claude_bars(limits: Limits, now: i64) -> [Bar; 2] {
+    [limits.claude.five_hour, limits.claude.seven_day].map(|w| Bar::at(w, now))
+}
+
+fn claude(fonts: &Fonts, bars: &[Bar; 2]) -> RgbImage {
     let mut img = key([0x21, 0x1d, 0x1a]);
-    for (y, title, window) in [
-        (8, "Session", limits.claude.five_hour),
-        (51, "Week", limits.claude.seven_day),
-    ] {
-        let bar = Bar::at(window, now);
+    for (y, title, bar) in [(8, "Session", &bars[0]), (51, "Week", &bars[1])] {
         label(
             &mut img,
             &fonts.bold,
@@ -194,12 +197,35 @@ fn weekly_only(fonts: &Fonts, limits: Limits, now: i64) -> RgbImage {
     img
 }
 
+// Only pixels are cached. The live frame always carries the newest device
+// generation, Teams state and launch target, even on a cache hit.
+#[derive(Default)]
+pub struct KeyCache {
+    codex: CodexKey,
+    claude: Option<([Bar; 2], RgbImage)>,
+    mic: Option<(crate::audio::State, RgbImage)>,
+    meeting: Option<(crate::calendar::View, RgbImage)>,
+}
+
+fn cached<T: PartialEq>(
+    slot: &mut Option<(T, RgbImage)>,
+    state: T,
+    draw: impl FnOnce(&T) -> RgbImage,
+) -> &RgbImage {
+    if slot.as_ref().is_none_or(|(last, _)| *last != state) {
+        let pixels = draw(&state);
+        *slot = Some((state, pixels));
+    }
+    &slot.as_ref().unwrap().1
+}
+
 pub fn keys(
     fonts: &Fonts,
     metrics: &Metrics,
     limits: Limits,
     now: i64,
-    codex: &mut CodexKey,
+    cache: &mut KeyCache,
+    bottom: Option<(crate::audio::State, crate::calendar::View)>,
 ) -> Keys {
     let cpu = metrics
         .cpu
@@ -207,13 +233,23 @@ pub fn keys(
         .back()
         .map_or_else(|| "--".into(), |v| format!("{v:.0}%"));
     let (ram, used) = metrics.ram_text();
+    let (mic, event) = match bottom {
+        Some((inputs, view)) => (
+            cached(&mut cache.mic, inputs, |s| microphone(fonts, *s)).clone(),
+            cached(&mut cache.meeting, view, |v| meeting(fonts, v)).clone(),
+        ),
+        None => (key(BLACK), key(BLACK)),
+    };
     [
         meter(fonts, "CPU", &cpu, &metrics.cpu, 22),
         meter(fonts, &ram, &used, &metrics.ram, 17),
-        claude(fonts, limits, now),
-        codex.image(fonts, limits, now).clone(),
-        key(BLACK),
-        key(BLACK),
+        cached(&mut cache.claude, claude_bars(limits, now), |bars| {
+            claude(fonts, bars)
+        })
+        .clone(),
+        cache.codex.image(fonts, limits, now).clone(),
+        mic,
+        event,
         key(BLACK),
         key(BLACK),
     ]
@@ -286,6 +322,41 @@ mod tests {
         assert_eq!(Bar::at(None, 1000).remaining, "--");
     }
     #[test]
+    fn cached_tiles_follow_visible_changes_only() {
+        use crate::{audio::State, calendar::View};
+        let mut cache = KeyCache::default();
+        let mut data = Limits::default();
+        data.claude.five_hour = Window::new(1., 2000, 1_000_000);
+        let mut draw = |data, now, mic| {
+            let pixels = keys(
+                &FONTS,
+                &Metrics::default(),
+                data,
+                now,
+                &mut cache,
+                Some((mic, View::Empty)),
+            );
+            (
+                pixels,
+                cache.claude.as_ref().unwrap().1.as_ptr(),
+                cache.mic.as_ref().unwrap().1.as_ptr(),
+            )
+        };
+        let (initial, bars, mic) = draw(data, 1000, State::Live);
+        data.claude.five_hour.as_mut().unwrap().observed_ms += 1000;
+        let (same, bars2, mic2) = draw(data, 1001, State::Live);
+        assert_eq!((bars, mic), (bars2, mic2));
+        assert_eq!(initial, same);
+        let (minute, _, _) = draw(data, 1041, State::Muted);
+        assert_ne!(minute[2], initial[2]);
+        assert_ne!(minute[4], initial[4]);
+        for now in [1900, 1901, 2000] {
+            let (pixels, _, _) = draw(data, now, State::Muted);
+            assert_eq!(pixels[2], claude(&FONTS, &claude_bars(data, now)));
+        }
+    }
+
+    #[test]
     fn bar_edges_and_threshold() {
         let mut data = Limits::default();
         for (used, start, end) in [
@@ -296,7 +367,7 @@ mod tests {
         ] {
             data.claude.five_hour = Window::new(used, 8000, 1_000_000);
             data.codex = data.claude.five_hour;
-            let img = claude(&FONTS, data, 1000);
+            let img = claude(&FONTS, &claude_bars(data, 1000));
             assert_eq!(img[(6, 33)], Rgb(start));
             assert_eq!(img[(89, 33)], Rgb(end));
             assert_eq!(img[(6, 76)], Rgb([0x37, 0x2c, 0x29]));

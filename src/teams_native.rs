@@ -410,7 +410,7 @@ pub fn state(enabled: bool) -> State {
 
 // Each observation can authorize at most one press. Check the same application,
 // window, control and current action again immediately before dispatch.
-pub fn toggle(expected: State) -> bool {
+pub fn toggle(expected: State, still_valid: impl FnOnce() -> bool) -> bool {
     if !ARMED.replace(false) {
         return false;
     }
@@ -423,7 +423,7 @@ pub fn toggle(expected: State) -> bool {
     let Ok(Some(now)) = scan(last.pid) else {
         return false;
     };
-    if now.state != expected || !last.same_control(&now) {
+    if now.state != expected || !last.same_control(&now) || !still_valid() {
         return false;
     }
     LAST.set(Some(last));

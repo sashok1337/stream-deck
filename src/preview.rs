@@ -1,3 +1,4 @@
+mod calendar;
 use crate::{
     device,
     model::{Claude, Limits, Metrics, Window},
@@ -11,7 +12,7 @@ use image::{
 };
 use std::path::Path;
 
-fn composite(keys: &[RgbImage], lcd: &RgbImage) -> RgbImage {
+fn composite(keys: &[RgbImage], lcd: &RgbImage, right: [u8; 3]) -> RgbImage {
     let mut img = RgbImage::from_pixel(434, 282, Rgb([38; 3]));
     for (i, key) in keys.iter().enumerate() {
         imageops::replace(
@@ -22,10 +23,10 @@ fn composite(keys: &[RgbImage], lcd: &RgbImage) -> RgbImage {
         );
     }
     imageops::replace(&mut img, lcd, 93, 214);
-    for x in [20, 354] {
+    for (x, color) in [(20, ORANGE), (354, right)] {
         for j in 0..6 {
             for i in 0..60 {
-                img.put_pixel(x + i, 240 + j, Rgb(ORANGE));
+                img.put_pixel(x + i, 240 + j, Rgb(color));
             }
         }
     }
@@ -77,21 +78,23 @@ pub fn export() -> Result<()> {
         limits.forecast = crate::forecast::Reading::Disabled;
     }
     codex_scenarios(&output.join("codex"), &fonts, time.and_utc().timestamp())?;
-    use crate::{audio::State as Inputs, teams::State::*};
+    use crate::audio::State as Inputs;
     let mut keys = render::keys(
         &fonts,
         &metrics,
         limits,
         time.and_utc().timestamp(),
-        &mut render::CodexKey::default(),
+        &mut render::KeyCache::default(),
+        None,
     );
-    keys[4] = render::microphone(&fonts, Muted, Inputs::Muted);
+    keys[4] = render::microphone(&fonts, Inputs::Muted);
+    calendar::export(&output.join("calendar"), &fonts, time, &mut keys)?;
     let clock = render::clock(&fonts, time);
     for (i, key) in keys.iter().enumerate() {
         key.save(output.join(format!("key-{i}.png")))?;
     }
     clock.save(output.join("infobar.png"))?;
-    let layout = composite(&keys, &clock);
+    let layout = composite(&keys, &clock, ORANGE);
     layout.save(output.join("composite.png"))?;
     imageops::resize(
         &layout,
@@ -103,7 +106,7 @@ pub fn export() -> Result<()> {
     for key in &mut keys {
         *key = device::proof(key, false)?;
     }
-    composite(&keys, &device::proof(&clock, true)?).save(output.join("jpeg-proof.png"))?;
+    composite(&keys, &device::proof(&clock, true)?, ORANGE).save(output.join("jpeg-proof.png"))?;
     // Inspect the longest labels and distinguish a missing observation from 0%.
     let mut extremes = Metrics::default();
     extremes.cpu.push(100.);
@@ -132,39 +135,29 @@ pub fn export() -> Result<()> {
         &extremes,
         extremes_limits,
         now,
-        &mut render::CodexKey::default(),
+        &mut render::KeyCache::default(),
+        None,
     );
-    keys[4] = render::microphone(&fonts, Muted, Inputs::Live);
-    composite(&keys, &render::clock(&fonts, midnight)).save(output.join("edge-cases.png"))?;
+    keys[4] = render::microphone(&fonts, Inputs::Mixed);
+    keys[5] = render::meeting(&fonts, &crate::calendar::View::NoAccess);
+    composite(&keys, &render::clock(&fonts, midnight), ORANGE)
+        .save(output.join("edge-cases.png"))?;
     let mut strip = RgbImage::from_pixel(520, 112, Rgb([38; 3]));
-    for (i, (name, state)) in [
-        ("closed", Closed),
-        ("idle", Idle),
-        ("unknown", Unknown),
-        ("muted", Muted),
-        ("live", Live),
+    for (i, (name, inputs)) in [
+        ("live", Inputs::Live),
+        ("muted", Inputs::Muted),
+        ("mixed", Inputs::Mixed),
+        ("partial", Inputs::PartialMuted),
+        ("unavailable", Inputs::Unavailable),
     ]
     .into_iter()
     .enumerate()
     {
-        let inputs = if state == Muted {
-            Inputs::Muted
-        } else {
-            Inputs::Live
-        };
-        let image = render::microphone(&fonts, state, inputs);
-        image.save(output.join(format!("teams-{name}.png")))?;
+        let image = render::microphone(&fonts, inputs);
+        image.save(output.join(format!("inputs-{name}.png")))?;
         imageops::replace(&mut strip, &image, 4 + 104 * i as i64, 8);
     }
-    strip.save(output.join("teams.png"))?;
-    for (name, input) in [
-        ("mixed", Inputs::Mixed),
-        ("partial", Inputs::PartialMuted),
-        ("unavailable", Inputs::Unavailable),
-    ] {
-        render::microphone(&fonts, Closed, input)
-            .save(output.join(format!("inputs-{name}.png")))?;
-    }
+    strip.save(output.join("microphone.png"))?;
     println!("Wrote {}", output.canonicalize()?.display());
     Ok(())
 }
@@ -235,7 +228,8 @@ mod tests {
             &metrics,
             limits,
             time.and_utc().timestamp(),
-            &mut render::CodexKey::default(),
+            &mut render::KeyCache::default(),
+            None,
         );
         let lcd = render::clock(&fonts, time);
         assert!(keys.iter().all(|k| k.dimensions() == (96, 96)));

@@ -1,0 +1,9 @@
+#!/bin/sh
+# launchd starts this from the internal drive, even when the project isn't mounted.
+set -eu
+dir="$HOME/Library/Application Support/Neo"
+export NEO_WATCH_RELEASE="$dir/neo"
+if [ -x "$NEO_WATCH_RELEASE" ] && [ -f "$NEO_WATCH_RELEASE" ]; then
+    exec "$NEO_WATCH_RELEASE" --live
+fi
+exec "$dir/neo-fallback" --live

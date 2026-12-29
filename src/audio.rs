@@ -1,6 +1,8 @@
 //! Core Audio HAL input mute controls only. Never starts audio I/O, changes a
 //! volume or default device, or sends a property to the output scope.
 use core_foundation_sys::base::{CFEqual, CFRelease, CFTypeRef};
+use objc2::rc::Retained;
+use objc2_foundation::{NSString, ns_string};
 use std::{
     cell::{Cell, RefCell},
     ffi::c_void,
@@ -83,9 +85,13 @@ unsafe extern "C" {
     ) -> i32;
 }
 
-// Only HAL identifiers, flags, stream formats and CF object pointers are read here.
-// Reject truncation, including a device list that shrank between calls.
-fn read<T: Copy>(id: u32, addr: &Address, out: &mut [T]) -> Option<()> {
+/// Reject truncation, including a device list that shrank between calls.
+///
+/// # Safety
+/// The property must use the C layout of `T` and every bit pattern must be
+/// valid for `T`, including after a partial write on error. The caller must
+/// honor the ownership rules for any returned object references.
+unsafe fn read<T: Copy>(id: u32, addr: &Address, out: &mut [T]) -> Option<()> {
     let bytes = u32::try_from(size_of_val(out)).ok()?;
     let mut size = bytes;
     // SAFETY: the aligned writable slice covers the byte count passed to HAL.
@@ -105,15 +111,49 @@ fn ids(id: u32, addr: Address) -> Option<Vec<u32>> {
     }
     let mut ids = vec![0; bytes as usize / 4];
     if !ids.is_empty() {
-        read(id, &addr, &mut ids)?
+        // SAFETY: device and stream lists are arrays of UInt32 object IDs.
+        unsafe { read(id, &addr, &mut ids)? }
     }
     Some(ids)
 }
 
 fn scalar(id: u32, addr: &Address) -> Option<u32> {
     let mut out = [0u32];
-    read(id, addr, &mut out)?;
+    // SAFETY: flags, transport types and starting channels are UInt32 values.
+    unsafe { read(id, addr, &mut out)? }
     Some(out[0])
+}
+
+// Identify the Teams loopback by its exact Core Audio name and transport.
+// A physical microphone with a similar display name must still be checked.
+const VIRTUAL: u32 = u32::from_be_bytes(*b"virt");
+const TEAMS_AUDIO: &str = "Microsoft Teams Audio";
+
+fn device_name(device: u32) -> Option<Retained<NSString>> {
+    let mut name = [ptr::null_mut::<NSString>()];
+    // SAFETY: kAudioObjectPropertyName returns a caller-owned CFString,
+    // toll-free bridged to NSString. Retained releases it after comparison.
+    unsafe {
+        read(device, &Address::new(b"lnam", GLOBAL, 0), &mut name)?;
+        Retained::from_raw(name[0])
+    }
+}
+
+fn ignored_input(
+    transport: Option<u32>,
+    name: impl FnOnce() -> Option<Retained<NSString>>,
+) -> bool {
+    transport == Some(VIRTUAL)
+        && name().is_some_and(|value| {
+            // SAFETY: both NSStrings are live, toll-free bridged CFStrings.
+            // Compare directly so the polling thread needs no UTF-8 temporaries.
+            unsafe {
+                CFEqual(
+                    Retained::as_ptr(&value).cast(),
+                    ptr::from_ref(ns_string!(TEAMS_AUDIO)).cast(),
+                ) != 0
+            }
+        })
 }
 
 #[derive(Debug, Copy, Clone, Eq, PartialEq)]
@@ -170,7 +210,8 @@ struct Uid(CFTypeRef);
 impl Uid {
     fn get(device: u32) -> Option<Self> {
         let mut uid = [ptr::null::<c_void>()];
-        read(device, &Address::new(b"uid ", GLOBAL, 0), &mut uid)?;
+        // SAFETY: the UID property supplies a CFStringRef released by Uid::drop.
+        unsafe { read(device, &Address::new(b"uid ", GLOBAL, 0), &mut uid)? }
         if uid[0].is_null() {
             None
         } else {
@@ -207,14 +248,25 @@ struct Snapshot {
 
 impl Snapshot {
     fn collect() -> Self {
+        Self::collect_with_exclusions().0
+    }
+
+    fn collect_with_exclusions() -> (Self, usize) {
         let mut result = Self::default();
+        let mut ignored = 0;
         let Some(devices) = ids(SYSTEM, Address::new(b"dev#", GLOBAL, 0)) else {
             result.unknown = 1;
-            return result;
+            return (result, ignored);
         };
         for device in devices {
             let streams = ids(device, Address::new(b"stm#", INPUT, 0));
             if streams.as_ref().is_some_and(Vec::is_empty) {
+                continue;
+            }
+            if ignored_input(scalar(device, &Address::new(b"tran", GLOBAL, 0)), || {
+                device_name(device)
+            }) {
+                ignored += 1;
                 continue;
             }
             let missing = match streams {
@@ -235,7 +287,7 @@ impl Snapshot {
             .controls
             .sort_unstable_by_key(|c| (c.device, c.element));
         result.controls.dedup();
-        result
+        (result, ignored)
     }
 
     fn inspect(&mut self, device: u32, streams: Vec<u32>) -> usize {
@@ -314,12 +366,18 @@ impl Snapshot {
                         && after.muted == mute
                 })
     }
+
+    fn same_live_inputs(&self, current: &Self) -> bool {
+        self.state() == State::Live && self == current
+    }
 }
 
 fn channels(stream: u32) -> Option<std::ops::Range<u32>> {
     let first = scalar(stream, &Address::new(b"schn", GLOBAL, 0))?;
     let mut description = [Format::default()];
-    read(stream, &Address::new(b"sfmt", GLOBAL, 0), &mut description)?;
+    // SAFETY: the virtual format is a C AudioStreamBasicDescription composed
+    // entirely of f64 and UInt32 fields.
+    unsafe { read(stream, &Address::new(b"sfmt", GLOBAL, 0), &mut description)? }
     let count = description[0].channels_per_frame;
     if first == 0 || !(1..=4096).contains(&count) {
         return None;
@@ -340,7 +398,10 @@ pub fn generation() -> u64 {
 }
 
 pub fn state() -> State {
-    let now = Snapshot::collect();
+    observe(Snapshot::collect())
+}
+
+fn observe(now: Snapshot) -> State {
     let state = PARTIAL.with_borrow_mut(|partial| {
         if partial.as_ref() == Some(&now) {
             State::PartialMuted
@@ -354,6 +415,16 @@ pub fn state() -> State {
     }
     LAST.set(Some(now));
     state
+}
+
+// A Teams rescan can take hundreds of milliseconds after HAL readback.
+// Require the same live controls and input identities before pressing AX.
+pub fn still_live() -> bool {
+    let current = Snapshot::collect();
+    LAST.with_borrow(|last| {
+        last.as_ref()
+            .is_some_and(|confirmed| confirmed.same_live_inputs(&current))
+    })
 }
 
 fn transport(device: u32) -> &'static str {
@@ -373,13 +444,16 @@ fn transport(device: u32) -> &'static str {
 }
 
 pub fn diagnose() {
-    let snapshot = Snapshot::collect();
+    let (snapshot, ignored) = Snapshot::collect_with_exclusions();
     println!(
-        "Core Audio: {} inputs, {} unknown or incomplete ({:?})",
+        "Core Audio: {} monitored, {} unknown or incomplete ({:?})",
         snapshot.inputs.len(),
         snapshot.unknown,
         snapshot.state()
     );
+    if ignored > 0 {
+        println!("  {TEAMS_AUDIO}: ignored (virtual)");
+    }
     for input in snapshot.inputs {
         let controls = snapshot
             .controls
@@ -419,7 +493,9 @@ pub fn set(expected: State, mute: bool) -> bool {
     // Drivers may apply writes asynchronously. Only read back; never reissue.
     for _ in 0..6 {
         thread::sleep(Duration::from_millis(40));
-        if Snapshot::collect().confirmed(&before, mute) {
+        let after = Snapshot::collect();
+        if after.confirmed(&before, mute) {
+            observe(after);
             return accepted;
         }
     }
@@ -448,6 +524,52 @@ mod tests {
                 .collect(),
         }
     }
+    #[test]
+    fn only_teams_virtual_audio_is_excluded() {
+        let teams = || Some(NSString::from_str(TEAMS_AUDIO));
+        assert!(ignored_input(Some(VIRTUAL), teams));
+        assert!(!ignored_input(Some(u32::from_be_bytes(*b"usb ")), teams));
+        assert!(!ignored_input(None, teams));
+        assert!(!ignored_input(Some(VIRTUAL), || None));
+        assert!(!ignored_input(Some(VIRTUAL), || Some(NSString::from_str(
+            "Microsoft Teams Audio Backup"
+        ))));
+    }
+
+    #[test]
+    #[ignore = "run alone because peak RSS is process-wide"]
+    fn virtual_name_stress() {
+        // Darwin reports ru_maxrss in bytes. Run on a worker without an
+        // enclosing pool, just like Core Audio polling after the Teams scan.
+        fn peak() -> i64 {
+            // SAFETY: getrusage initializes the struct on success.
+            unsafe {
+                let mut usage = std::mem::MaybeUninit::uninit();
+                assert_eq!(libc::getrusage(libc::RUSAGE_SELF, usage.as_mut_ptr()), 0);
+                usage.assume_init().ru_maxrss
+            }
+        }
+        thread::spawn(|| {
+            let check = || {
+                assert!(!ignored_input(Some(VIRTUAL), || Some(NSString::from_str(
+                    "Звуковий пристрій 🎤"
+                ))));
+            };
+            for _ in 0..1_000 {
+                check();
+            }
+            let start = peak();
+            for _ in 0..200_000 {
+                check();
+            }
+            let growth = peak() - start;
+            println!("peak RSS growth over 200,000 comparisons = {growth} bytes");
+            assert!(growth < 8 * 1024 * 1024);
+        })
+        .join()
+        .unwrap();
+    }
+
     #[test]
     fn supported_inputs_do_not_hide_unknowns() {
         assert_eq!(snapshot(&[], 0).state(), State::Unavailable);
@@ -520,5 +642,18 @@ mod tests {
         assert!(after.confirmed(&before, true));
         after.unknown += 1;
         assert!(!after.confirmed(&before, true));
+    }
+
+    #[test]
+    fn teams_unmute_requires_the_exact_live_inputs_after_ax_scan() {
+        let confirmed = snapshot(&[false], 0);
+        let mut current = snapshot(&[false], 0);
+        assert!(confirmed.same_live_inputs(&current));
+        current.controls[0].device += 1;
+        assert!(!confirmed.same_live_inputs(&current));
+        assert!(!confirmed.same_live_inputs(&snapshot(&[false, false], 0)));
+        assert!(!confirmed.same_live_inputs(&snapshot(&[true], 0)));
+        let muted = snapshot(&[true], 0);
+        assert!(!muted.same_live_inputs(&muted));
     }
 }

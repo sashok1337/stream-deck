@@ -22,6 +22,8 @@ use std::{
 use tempfile::NamedTempFile;
 
 const FILE: &str = "claude.json";
+const MAX_CACHE: u64 = 4096;
+const MAX_STATUS: u64 = 1024 * 1024;
 
 fn directory() -> Result<PathBuf> {
     let path = match env::var_os("NEO_CACHE_DIR") {
@@ -48,11 +50,44 @@ fn private(path: &Path, is_dir: bool) -> Result<File> {
     Ok(file)
 }
 
-fn load(dir: &Path) -> Result<Claude> {
+fn bounded(input: impl Read, max: u64) -> Result<Vec<u8>> {
+    let mut bytes = Vec::new();
+    input.take(max + 1).read_to_end(&mut bytes)?;
+    ensure!(bytes.len() as u64 <= max, "oversized Claude input");
+    Ok(bytes)
+}
+
+// Read the identity from the same open descriptor as the bytes. A writer
+// atomically replacing the path during a read is picked up on the next tick.
+#[derive(PartialEq)]
+struct Revision {
+    device: u64,
+    inode: u64,
+    modified: std::time::SystemTime,
+    size: u64,
+}
+
+fn changed(dir: &Path, previous: &mut Option<Revision>) -> Result<Option<Claude>> {
+    private(dir, true)?;
     let file = private(&dir.join(FILE), false)?;
-    ensure!(file.metadata()?.len() <= 4096, "oversized cache");
+    let meta = file.metadata()?;
+    let revision = Revision {
+        device: meta.dev(),
+        inode: meta.ino(),
+        modified: meta.modified()?,
+        size: meta.len(),
+    };
+    if previous.as_ref() == Some(&revision) {
+        return Ok(None);
+    }
+    let bytes = bounded(file, MAX_CACHE)?;
+    *previous = Some(revision);
+    decode(&bytes).map(Some)
+}
+
+fn decode(bytes: &[u8]) -> Result<Claude> {
     let value: Value =
-        serde_json::from_reader(file.take(4096)).map_err(|_| anyhow::anyhow!("invalid cache"))?;
+        serde_json::from_slice(bytes).map_err(|_| anyhow::anyhow!("invalid cache"))?;
     let now = Utc::now().timestamp();
     let window = |key: &str| {
         let w: Window = serde_json::from_value(value[key].clone()).ok()?;
@@ -69,6 +104,10 @@ fn load(dir: &Path) -> Result<Claude> {
     };
     ensure!(data != Claude::default(), "no current Claude limits");
     Ok(data)
+}
+
+fn load(dir: &Path) -> Result<Claude> {
+    decode(&bounded(private(&dir.join(FILE), false)?, MAX_CACHE)?)
 }
 
 pub fn read() -> Result<Claude> {
@@ -89,7 +128,7 @@ struct RateLimits {
 }
 
 fn parse(input: impl Read, observed_ms: i64) -> Result<Claude> {
-    let status: Status = serde_json::from_reader(input)
+    let status: Status = serde_json::from_slice(&bounded(input, MAX_STATUS)?)
         .map_err(|_| anyhow::anyhow!("invalid Claude status line"))?;
     let Some(limits) = status.rate_limits else {
         return Ok(Claude::default());
@@ -173,11 +212,12 @@ pub fn helper() -> Result<()> {
 const REFRESH: i64 = 15 * 60;
 const RESET_GRACE: i64 = 5;
 
-fn next_probe(last: i64, data: Claude) -> i64 {
+fn next_probe(last: i64, data: Claude, retry_at: Option<i64>) -> i64 {
     [data.five_hour, data.seven_day]
         .into_iter()
         .flatten()
         .filter_map(|w| w.reset.map(|reset| reset + RESET_GRACE))
+        .chain(retry_at)
         .filter(|t| *t > last)
         .fold(last + REFRESH, i64::min)
 }
@@ -190,9 +230,14 @@ fn publish(limits: &Mutex<Limits>, data: Claude) {
 
 pub fn monitor(stop: &AtomicBool, limits: &Mutex<Limits>) {
     let mut last = None;
+    let mut retry_at = None;
+    let mut revision = None;
+    let cache_dir = directory().ok();
     let mut previous = Utc::now().timestamp();
     while !stop.load(Ordering::Relaxed) {
-        if let Ok(data) = read() {
+        if let Some(dir) = &cache_dir
+            && let Ok(Some(data)) = changed(dir, &mut revision)
+        {
             publish(limits, data);
         }
         let now = Utc::now().timestamp();
@@ -204,13 +249,18 @@ pub fn monitor(stop: &AtomicBool, limits: &Mutex<Limits>) {
             .any(|w| w.stale(now) || !w.current(now));
         let woke = now - previous > 5;
         if last.is_none_or(|t| {
-            now < t || now >= next_probe(t, data) || (woke && stale && now - t >= 60)
+            now < t || now >= next_probe(t, data, retry_at) || (woke && stale && now - t >= 60)
         }) {
             last = Some(now);
+            retry_at = None;
             match claude_probe::probe(stop) {
-                Ok(fresh) => {
+                Ok(probe) => {
+                    retry_at = probe.retry_at;
+                    let fresh = probe.limits;
                     publish(limits, fresh);
-                    if directory().and_then(|dir| save(&dir, fresh)).is_err() {
+                    if fresh != Claude::default()
+                        && directory().and_then(|dir| save(&dir, fresh)).is_err()
+                    {
                         eprintln!("Could not update private Claude cache. Using in-memory data.");
                     }
                 }
@@ -229,7 +279,11 @@ pub fn diagnose() -> Result<()> {
     let stop = std::sync::Arc::new(AtomicBool::new(false));
     let signal = stop.clone();
     ctrlc::set_handler(move || signal.store(true, Ordering::Relaxed))?;
-    let data = claude_probe::probe(&stop)?;
+    let probe = claude_probe::probe(&stop)?;
+    if probe.retry_at.is_some() {
+        eprintln!("Claude reset in progress. Retry after this minute.");
+    }
+    let data = probe.limits;
     for (name, window) in [("Session", data.five_hour), ("Week", data.seven_day)] {
         if let Some(w) = window {
             let Some(time) = w.reset else {
@@ -259,14 +313,56 @@ mod tests {
             five_hour: Window::new(1., 1200, 1_000_000),
             seven_day: Window::new(3., 1300, 1_000_000),
         };
-        assert_eq!(next_probe(1000, Claude::default()), 1900);
-        assert_eq!(next_probe(1000, data), 1205);
-        assert_eq!(next_probe(1205, data), 1305);
-        assert_eq!(next_probe(1305, data), 2205);
+        assert_eq!(next_probe(1000, Claude::default(), None), 1900);
+        assert_eq!(next_probe(1000, data, None), 1205);
+        assert_eq!(next_probe(1205, data, Some(1260)), 1260);
+        assert_eq!(next_probe(1205, data, None), 1305);
+        assert_eq!(next_probe(1305, data, None), 2205);
         let limits = Mutex::new(Limits::default());
         publish(&limits, data);
         publish(&limits, Claude::default());
         assert_eq!(limits.lock().unwrap().claude, data);
+    }
+
+    #[test]
+    fn terminal_readings_keep_the_precise_status_line_reset() {
+        let mut slot = Window::new(1., 1259, 1_000_000);
+        merge(&mut slot, Window::new(2., 1200, 1_100_000));
+        assert_eq!(slot, Window::new(2., 1259, 1_100_000));
+        merge(&mut slot, None);
+        assert_eq!(slot, Window::new(2., 1259, 1_100_000));
+    }
+
+    #[test]
+    fn bounded_status_and_cache_reject_oversized_valid_prefixes() {
+        let mut input = b"{}".to_vec();
+        input.resize(MAX_STATUS as usize, b' ');
+        assert!(parse(input.as_slice(), 100_000).is_ok());
+        input.push(b' ');
+        assert!(parse(input.as_slice(), 100_000).is_err());
+        let mut reader = input.as_slice();
+        assert!(bounded(&mut reader, MAX_CACHE).is_err());
+        assert_eq!(input.len() - reader.len(), MAX_CACHE as usize + 1);
+    }
+
+    #[test]
+    fn unchanged_cache_is_skipped_but_same_size_replacement_is_loaded() {
+        let root = tempfile::tempdir().unwrap();
+        let dir = root.path().join("neo");
+        let now = Utc::now().timestamp_millis();
+        let mut revision = None;
+        let mut previous_size = None;
+        for used in [1., 2.] {
+            let data = Claude {
+                five_hour: Window::new(used, now / 1000 + 500, now),
+                seven_day: None,
+            };
+            save(&dir, data).unwrap();
+            let size = dir.join(FILE).metadata().unwrap().len();
+            assert_eq!(size, *previous_size.get_or_insert(size));
+            assert_eq!(changed(&dir, &mut revision).unwrap(), Some(data));
+            assert_eq!(changed(&dir, &mut revision).unwrap(), None);
+        }
     }
 
     #[test]

@@ -1,0 +1,22 @@
+#!/bin/sh
+# Build the native permission owner once, independently of Cargo builds.
+set -eu
+cd "$(dirname "$0")/.."
+root=$(pwd -P)
+out="$root/target/login"
+app="$out/Neo.app"
+mkdir -p "$app/Contents/MacOS"
+plist="$app/Contents/Info.plist"
+install -m 644 macos/Info.plist "$plist"
+plutil -replace CFBundleIdentifier -string local.neo.dashboard.host "$plist"
+plutil -replace CFBundleExecutable -string Neo "$plist"
+volume=$(xcrun swift -module-cache-path "$out/swift-cache" -e 'import Foundation
+let url = URL(fileURLWithPath: FileManager.default.currentDirectoryPath)
+print(try url.resourceValues(forKeys: [.volumeUUIDStringKey]).volumeUUIDString ?? "")')
+test -n "$volume"
+plutil -replace NeoBuildVolume -string "$volume" "$plist"
+plutil -replace NeoProjectPath -string "$root" "$plist"
+xcrun swiftc -O -module-cache-path "$out/swift-cache" macos/NeoHost.swift -o "$app/Contents/MacOS/Neo"
+codesign --force --sign "${NEO_SIGN_IDENTITY:--}" "$app"
+codesign --verify --strict "$app"
+echo "$app"

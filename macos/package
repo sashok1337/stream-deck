@@ -1,0 +1,16 @@
+#!/bin/sh
+# Package the existing build without altering the release watched by launchd.
+set -eu
+cd "$(dirname "$0")/.."
+profile=${1:-release}
+case "$profile" in debug|release) ;; *) echo "Use debug or release" >&2; exit 2 ;; esac
+dir="target/$profile"
+app="$dir/Neo.app"
+test -x "$dir/neo" || { echo "Build $dir/neo first." >&2; exit 1; }
+/usr/bin/plutil -lint macos/Info.plist
+/bin/mkdir -p "$app/Contents/MacOS"
+/usr/bin/install -m 644 macos/Info.plist "$app/Contents/Info.plist"
+/usr/bin/install -m 755 "$dir/neo" "$app/Contents/MacOS/neo"
+/usr/bin/codesign --force --sign "${NEO_SIGN_IDENTITY:--}" "$app"
+/usr/bin/codesign --verify --strict "$app"
+echo "$app"

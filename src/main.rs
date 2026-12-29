@@ -1,4 +1,5 @@
 mod audio;
+mod calendar;
 mod claude;
 mod claude_probe;
 mod codex;
@@ -8,6 +9,7 @@ mod input;
 mod live;
 mod model;
 mod preview;
+mod release;
 mod render;
 mod teams;
 mod teams_native;
@@ -16,6 +18,7 @@ use input::App;
 
 fn doctor() {
     device::diagnose();
+    calendar::check();
     audio::diagnose();
     println!(
         "Claude CLI: {}",
@@ -47,9 +50,17 @@ fn doctor() {
     );
 }
 
-const USAGE: &str = "Usage: neo --preview | --doctor | --live | --claude-usage | claude-status";
+const USAGE: &str = "Usage: neo --preview | --doctor | --live | --claude-usage | claude-status | calendar {list|next|doctor|authorize}";
 fn main() -> anyhow::Result<()> {
     let args: Vec<_> = std::env::args().skip(1).collect();
+    if let [group, action] = args.as_slice()
+        && group == "calendar"
+    {
+        return calendar::diagnose(action);
+    }
+    if args.is_empty() && std::env::current_exe()?.ends_with("Contents/MacOS/neo") {
+        return live::run();
+    }
     anyhow::ensure!(args.len() == 1, USAGE);
     match args[0].as_str() {
         "--preview" => preview::export()?,

@@ -1,5 +1,6 @@
 use crate::{
-    input::{App, Buttons},
+    calendar::{Led, Monitor, Target},
+    input::{Buttons, Launcher, MeetingButton},
     render::{Keys, ORANGE},
     teams::{Controller, Reading},
     teams_native,
@@ -16,7 +17,7 @@ use std::{
         atomic::{AtomicBool, Ordering},
     },
     thread,
-    time::{Duration, SystemTime},
+    time::{Duration, Instant, SystemTime},
 };
 
 fn encode(pixels: &RgbImage, lcd: bool) -> image::ImageResult<Vec<u8>> {
@@ -36,9 +37,13 @@ pub fn proof(pixels: &RgbImage, lcd: bool) -> image::ImageResult<RgbImage> {
 }
 
 pub struct Frame {
+    pub sampled: SystemTime,
     pub keys: Keys,
     pub clock: RgbImage,
     pub teams: Reading,
+    pub target: Target,
+    pub led: Led,
+    pub reminder: bool,
 }
 pub type Latest = Arc<Mutex<Arc<Frame>>>;
 
@@ -69,66 +74,202 @@ fn paint(deck: &StreamDeck, frame: &Frame, old: Option<&Frame>, brightness: u8) 
     if old.is_none() {
         deck.set_brightness(brightness)?;
         let [r, g, b] = ORANGE;
-        for i in 0..2 {
-            deck.set_touchpoint_color(i, r, g, b)?;
-        }
+        deck.set_touchpoint_color(0, r, g, b)?;
     }
+    let mut dirty = false;
     for (i, key) in frame.keys.iter().enumerate() {
         if old.is_none_or(|o| o.keys[i] != *key) {
             deck.write_image(i as u8, &encode(key, false)?)?;
+            dirty = true;
         }
     }
-    deck.flush()?;
+    if dirty {
+        deck.flush()?;
+    }
     if old.is_none_or(|o| o.clock != frame.clock) {
         deck.write_lcd_fill(&encode(&frame.clock, true)?)?;
     }
     Ok(())
 }
 
-fn session(latest: &Latest, stop: &AtomicBool, brightness: u8, teams: &Controller) -> Result<()> {
-    let deck = discover(true)?.expect("connection requested");
-    let mut previous: Option<Arc<Frame>> = None;
-    let mut buttons = Buttons::default();
-    let mut last = SystemTime::now();
-    while !stop.load(Ordering::Relaxed) {
-        teams_native::pump();
-        // Wall time advances over macOS sleep. Resend even unchanged pixels on wake.
-        let now = SystemTime::now();
-        if !now
-            .duration_since(last)
-            .is_ok_and(|gap| gap <= Duration::from_secs(2))
-        {
-            previous = None;
-        }
-        last = now;
-        let frame = latest.lock().unwrap().clone();
-        let shown = frame.teams;
-        if previous.as_ref().is_none_or(|p| !Arc::ptr_eq(&frame, p)) {
-            paint(&deck, &frame, previous.as_deref(), brightness)?;
-            if previous.is_none() {
-                eprintln!("Neo: main displayed at {brightness}% brightness");
-            }
-            previous = Some(frame);
-        }
-        if let StreamDeckInput::ButtonStateChange(report) =
-            deck.read_input(Some(Duration::from_millis(40)))?
-            && buttons.update(&report, App::open)
-        {
-            teams.press(shown);
+struct RightLed {
+    last: Option<[u8; 3]>,
+    phase: Led,
+    since: Instant,
+    from: [u8; 3],
+    next: Instant,
+}
+
+impl RightLed {
+    fn new() -> Self {
+        let now = Instant::now();
+        Self {
+            last: None,
+            phase: Led::Default,
+            since: now,
+            from: ORANGE,
+            next: now,
         }
     }
-    // A cached red icon would be misleading once monitoring has stopped.
-    deck.write_image(4, &encode(&RgbImage::new(96, 96), false)?)?;
-    deck.flush()?;
+
+    fn update(&mut self, phase: Led, now: Instant) -> Option<[u8; 3]> {
+        if self.phase != phase {
+            self.since = now;
+            self.from = self.last.unwrap_or(ORANGE);
+            self.phase = phase;
+        } else if now < self.next {
+            return None;
+        }
+        self.next = now + Duration::from_millis(95);
+        let t = now.duration_since(self.since).as_secs_f32();
+        let to = phase.color(t);
+        let color = std::array::from_fn(|i| {
+            let a = self.from[i] as f32;
+            (a + (to[i] as f32 - a) * (t / 0.55).min(1.)).round() as u8
+        });
+        (self.last.replace(color) != Some(color)).then_some(color)
+    }
+}
+
+// These are the only displays that may retain a private or misleading status.
+// Try each operation even if the previous one failed, including during unwind.
+#[derive(Debug, PartialEq)]
+enum Clear {
+    Key(u8),
+    Flush,
+    Led,
+    Reminder,
+}
+
+struct StatusGuard<F: FnMut(Clear) -> Result<()>> {
+    send: F,
+    reminder: bool,
+}
+
+impl<F: FnMut(Clear) -> Result<()>> StatusGuard<F> {
+    fn clear(&mut self) {
+        for action in [Clear::Key(4), Clear::Key(5), Clear::Flush, Clear::Led]
+            .into_iter()
+            .chain(self.reminder.then_some(Clear::Reminder))
+        {
+            let _ = (self.send)(action);
+        }
+    }
+}
+
+impl<F: FnMut(Clear) -> Result<()>> Drop for StatusGuard<F> {
+    fn drop(&mut self) {
+        self.clear();
+    }
+}
+
+fn fresh(sampled: SystemTime, now: SystemTime) -> bool {
+    now.duration_since(sampled)
+        .is_ok_and(|age| age <= Duration::from_secs(2))
+}
+
+fn session(
+    latest: &Latest,
+    stop: &AtomicBool,
+    brightness: u8,
+    teams: &Controller,
+    calendar: &Monitor,
+    apps: &Launcher,
+) -> Result<()> {
+    let deck = discover(true)?.expect("connection requested");
+    let blank = encode(&RgbImage::new(96, 96), false)?;
+    let mut status = StatusGuard {
+        reminder: false,
+        send: |action| {
+            match action {
+                Clear::Key(key) => deck.write_image(key, &blank)?,
+                Clear::Flush => deck.flush()?,
+                Clear::Led => {
+                    let [r, g, b] = ORANGE;
+                    deck.set_touchpoint_color(1, r, g, b)?;
+                }
+                Clear::Reminder => deck.write_lcd_fill(&encode(&RgbImage::new(248, 58), true)?)?,
+            }
+            Ok(())
+        },
+    };
+    let mut previous: Option<Arc<Frame>> = None;
+    let mut buttons = Buttons::default();
+    let mut meeting = MeetingButton::new();
+    let mut led = RightLed::new();
+    let mut last = SystemTime::now();
+    let mut waiting = false;
+    while !stop.load(Ordering::Relaxed) {
+        teams_native::pump();
+        let frame = latest.lock().unwrap().clone();
+        let now = SystemTime::now();
+        // USB can resume before the dashboard. Blank sensitive pixels once,
+        // then drain reports until a fresh frame is available.
+        let stale = !fresh(frame.sampled, now);
+        if !fresh(last, now) || (stale && !waiting) {
+            // On reconnect, the hardware may still show an old reminder.
+            status.reminder |= previous.is_none();
+            status.clear();
+            previous = None;
+            meeting.cancel();
+            led = RightLed::new();
+        }
+        waiting = stale;
+        last = now;
+        if !stale {
+            if previous.as_ref().is_none_or(|p| !Arc::ptr_eq(&frame, p)) {
+                status.reminder |= frame.reminder;
+                paint(&deck, &frame, previous.as_deref(), brightness)?;
+                status.reminder = frame.reminder;
+                if previous.is_none() {
+                    eprintln!("Neo: main displayed at {brightness}% brightness");
+                }
+                previous = Some(frame.clone());
+            }
+            if let Some([r, g, b]) = led.update(frame.led, Instant::now()) {
+                deck.set_touchpoint_color(1, r, g, b)?;
+            }
+        }
+        let report = deck.read_input(Some(Duration::from_millis(40)))?;
+        // Sleep can also span a blocking HID read. Never bind a queued
+        // press or an unfinished hold to an outdated invitation.
+        if stop.load(Ordering::Relaxed) || stale || !fresh(frame.sampled, SystemTime::now()) {
+            meeting.cancel();
+            if let StreamDeckInput::ButtonStateChange(report) = report {
+                buttons.update(&report, |_| {});
+                meeting.suppress(report.get(5).copied());
+            }
+            continue;
+        }
+        let at = Instant::now();
+        let down = if let StreamDeckInput::ButtonStateChange(report) = report {
+            if buttons.update(&report, |app| apps.request(app)) {
+                teams.press(frame.teams);
+            }
+            report.get(5).copied()
+        } else {
+            None
+        };
+        if let Some((target, long)) = meeting.update(down, &frame.target, at) {
+            calendar.launch(target, long);
+        }
+    }
     Ok(())
 }
 
-pub fn run(latest: Latest, stop: &AtomicBool, brightness: u8, teams: &Controller) {
+pub fn run(
+    latest: Latest,
+    stop: &AtomicBool,
+    brightness: u8,
+    teams: &Controller,
+    calendar: &Monitor,
+    apps: &Launcher,
+) {
     let mut delay = 1;
     let mut previous = String::new();
     while !stop.load(Ordering::Relaxed) {
         let start = SystemTime::now();
-        if let Err(err) = session(&latest, stop, brightness, teams) {
+        if let Err(err) = session(&latest, stop, brightness, teams, calendar, apps) {
             let message = err.to_string();
             if message != previous || start.elapsed().is_ok_and(|t| t > Duration::from_secs(5)) {
                 eprintln!("{message}. Retrying automatically.");
@@ -144,5 +285,105 @@ pub fn run(latest: Latest, stop: &AtomicBool, brightness: u8, teams: &Controller
             }
             delay = (2 * delay).min(8);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn wake_discards_old_frames_and_held_presses_until_release() {
+        let start = SystemTime::now();
+        let wake = start + Duration::from_secs(3600);
+        let tick = Instant::now();
+        let mut button = MeetingButton::new();
+        assert_eq!(button.update(Some(true), &1, tick), None);
+        assert!(!fresh(start, wake));
+        assert!(!fresh(wake, start));
+        button.cancel();
+        assert!(!fresh(start, wake + Duration::from_millis(800)));
+        button.suppress(Some(true));
+        assert!(fresh(wake, wake + Duration::from_secs(1)));
+        assert_eq!(
+            button.update(Some(true), &2, tick + Duration::from_secs(1)),
+            None
+        );
+        assert_eq!(
+            button.update(Some(false), &2, tick + Duration::from_secs(1)),
+            None
+        );
+        assert_eq!(
+            button.update(Some(true), &2, tick + Duration::from_secs(2)),
+            None
+        );
+        assert_eq!(
+            button.update(Some(false), &2, tick + Duration::from_secs(2)),
+            Some((2, false))
+        );
+    }
+
+    #[test]
+    fn sigterm_clears_the_fake_deck() {
+        const CHILD: &str = "NEO_TEST_SIGTERM_CHILD";
+        if std::env::var_os(CHILD).is_none() {
+            // Signal only the isolated test process, never the main harness.
+            let status = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", "device::tests::sigterm_clears_the_fake_deck"])
+                .env(CHILD, "1")
+                .status()
+                .unwrap();
+            assert!(status.success());
+            return;
+        }
+        let stop = Arc::new(AtomicBool::new(false));
+        crate::live::install_shutdown_handler(&stop).unwrap();
+        let mut writes = Vec::new();
+        {
+            let _guard = StatusGuard {
+                reminder: true,
+                send: |action| {
+                    writes.push(action);
+                    Ok(())
+                },
+            };
+            // SAFETY: raise targets only the current process with a handled signal.
+            assert_eq!(unsafe { libc::raise(libc::SIGTERM) }, 0);
+            let start = Instant::now();
+            while !stop.load(Ordering::Relaxed) && start.elapsed() < Duration::from_secs(2) {
+                thread::sleep(Duration::from_millis(5));
+            }
+            assert!(stop.load(Ordering::Relaxed));
+        }
+        assert_eq!(
+            writes,
+            [
+                Clear::Key(4),
+                Clear::Key(5),
+                Clear::Flush,
+                Clear::Led,
+                Clear::Reminder
+            ]
+        );
+    }
+
+    #[test]
+    fn device_panic_still_attempts_all_cleanup_writes() {
+        let mut writes = Vec::new();
+        let failed = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _guard = StatusGuard {
+                reminder: false,
+                send: |action| {
+                    writes.push(action);
+                    anyhow::bail!("simulated device error")
+                },
+            };
+            panic!("simulated USB thread panic");
+        }));
+        assert!(failed.is_err());
+        assert_eq!(
+            writes,
+            [Clear::Key(4), Clear::Key(5), Clear::Flush, Clear::Led]
+        );
     }
 }

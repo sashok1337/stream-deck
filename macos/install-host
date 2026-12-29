@@ -1,0 +1,38 @@
+#!/bin/sh
+# Migrate the existing symlink-based per-user Neo service. Keep the existing
+# environment, log locations, throttle and login settings.
+set -eu
+cd "$(dirname "$0")/.."
+domain="gui/$(id -u)"
+label=local.neo.dashboard
+agent="$HOME/Library/LaunchAgents/$label.plist"
+support="$HOME/Library/Application Support/Neo"
+backup="$support/$label.before-host.plist"
+app="$HOME/Applications/Neo.app"
+if [ -e "$app" ] || [ -L "$app" ] || [ -e "$backup" ]; then
+    echo "Existing app or backup found. No changes made." >&2
+    exit 1
+fi
+test "$(plutil -extract Label raw -o - "$agent")" = "$label"
+test "$(plutil -extract ProgramArguments.0 raw -o - "$agent")" = "$support/start-neo"
+test "$(readlink "$support/neo")" = "$(pwd -P)/target/release/neo"
+test -x "$support/neo-fallback"
+test -x "$support/neo"
+codesign --verify --strict target/login/Neo.app
+launchctl print "$domain/$label" >/dev/null
+mkdir -p "$HOME/Applications"
+ditto target/login/Neo.app "$app"
+codesign --verify --strict "$app"
+install -m 600 "$agent" "$backup"
+staged="$support/$label.staged.plist"
+install -m 600 "$agent" "$staged"
+plutil -replace ProgramArguments -json '[]' "$staged"
+plutil -insert ProgramArguments.0 -string "$app/Contents/MacOS/Neo" "$staged"
+plutil -replace AssociatedBundleIdentifiers -string local.neo.dashboard.host "$staged"
+plutil -lint "$staged"
+launchctl bootout "$domain/$label"
+if ! mv "$staged" "$agent" || ! launchctl bootstrap "$domain" "$agent"; then
+    install -m 600 "$backup" "$agent"
+    launchctl bootstrap "$domain" "$agent"
+    exit 1
+fi

@@ -1,7 +1,8 @@
 use crate::{
-    claude, codex,
+    calendar, claude, codex,
     device::{self, Frame, Latest},
     forecast,
+    input::Launcher,
     model::{Limits, Metrics},
     render::{self, Fonts},
     teams,
@@ -24,15 +25,17 @@ fn dashboard(
     limits: Arc<Mutex<Limits>>,
     stop: &AtomicBool,
     controller: &teams::Controller,
+    calendar: &calendar::Monitor,
 ) {
     let mut system = System::new();
     let mut metrics = Metrics::default();
     let mut last = None;
     let mut minute = None;
-    let mut codex = render::CodexKey::default();
+    let mut cache = render::KeyCache::default();
+    let mut clock_face = None;
     while !stop.load(Ordering::Relaxed) {
-        let now = Local::now();
         let wall = SystemTime::now();
+        let now = chrono::DateTime::<Local>::from(wall);
         // Skip deltas that span a sleep or the initial CPU baseline.
         system.refresh_cpu_usage();
         system.refresh_memory();
@@ -49,23 +52,67 @@ fn dashboard(
         metrics.memory(system.used_memory(), system.total_memory());
         let local = now.naive_local();
         let marker = (local.date(), local.hour(), local.minute());
-        let clock = if minute == Some(marker) {
-            latest.lock().unwrap().clock.clone()
-        } else {
+        if minute != Some(marker) {
             minute = Some(marker);
-            render::clock(&fonts, local)
-        };
+            clock_face = Some(render::clock(&fonts, local));
+        }
         let snapshot = *limits.lock().unwrap();
-        let mut keys = render::keys(&fonts, &metrics, snapshot, now.timestamp(), &mut codex);
         let teams = *controller.reading.lock().unwrap();
-        keys[4] = render::microphone(&fonts, teams.state, teams.inputs);
-        *latest.lock().unwrap() = Arc::new(Frame { keys, clock, teams });
+        let call = matches!(teams.state, teams::State::Live | teams::State::Muted);
+        let display = calendar.display(now, call);
+        let keys = render::keys(
+            &fonts,
+            &metrics,
+            snapshot,
+            now.timestamp(),
+            &mut cache,
+            Some((teams.inputs, display.view)),
+        );
+        let clock = if let Some(view) = &display.flash {
+            render::reminder(&fonts, view)
+        } else {
+            clock_face.as_ref().unwrap().clone()
+        };
+        *latest.lock().unwrap() = Arc::new(Frame {
+            sampled: wall,
+            keys,
+            clock,
+            teams,
+            target: display.target,
+            led: display.led,
+            reminder: display.flash.is_some(),
+        });
         // Align samples and clock updates with local second boundaries.
         let nanos = Local::now().timestamp_subsec_nanos();
         thread::park_timeout(
             Duration::from_secs(1).saturating_sub(Duration::from_nanos(nanos.into())),
         );
     }
+}
+
+// Scoped threads propagate their panics only after all threads exit. Signal
+// the others during unwinding so the USB loop and the joins can finish.
+struct StopOnPanic<'a>(&'a AtomicBool);
+
+impl Drop for StopOnPanic<'_> {
+    fn drop(&mut self) {
+        if thread::panicking() {
+            self.0.store(true, Ordering::Relaxed);
+        }
+    }
+}
+
+fn supervised<'a>(stop: &'a AtomicBool, work: impl FnOnce() + Send + 'a) -> impl FnOnce() + 'a {
+    move || {
+        let _guard = StopOnPanic(stop);
+        work();
+    }
+}
+
+pub(crate) fn install_shutdown_handler(stop: &Arc<AtomicBool>) -> Result<()> {
+    let signal = stop.clone();
+    ctrlc::set_handler(move || signal.store(true, Ordering::Relaxed))?;
+    Ok(())
 }
 
 pub fn run() -> Result<()> {
@@ -76,8 +123,7 @@ pub fn run() -> Result<()> {
     ensure!(brightness <= 100, "NEO_BRIGHTNESS must be 0–100");
     let fonts = Fonts::load()?;
     let stop = Arc::new(AtomicBool::new(false));
-    let signal = stop.clone();
-    ctrlc::set_handler(move || signal.store(true, Ordering::Relaxed))?;
+    install_shutdown_handler(&stop)?;
     let cfg = forecast::Config::load()?;
     let initial = Limits {
         forecast: if cfg.enabled {
@@ -90,34 +136,111 @@ pub fn run() -> Result<()> {
     let limits = Arc::new(Mutex::new(initial));
     let refresh_requested = AtomicBool::new(false);
     let (controller, rx) = teams::Controller::new();
+    let calendar = calendar::Monitor::new();
     let now = Local::now();
     let latest = Arc::new(Mutex::new(Arc::new(Frame {
+        sampled: SystemTime::now(),
         keys: render::keys(
             &fonts,
             &Metrics::default(),
             initial,
             now.timestamp(),
-            &mut render::CodexKey::default(),
+            &mut render::KeyCache::default(),
+            None,
         ),
         clock: render::clock(&fonts, now.naive_local()),
         teams: teams::Reading::default(),
+        target: calendar::Target::default(),
+        led: calendar::Led::default(),
+        reminder: false,
     })));
-    eprintln!("Neo main running. Press Ctrl-C to stop.");
     thread::scope(|s| {
-        let worker =
-            s.spawn(|| dashboard(fonts, latest.clone(), limits.clone(), &stop, &controller));
-        let cache = s.spawn(|| claude::monitor(&stop, &limits));
-        s.spawn(|| teams::run(&controller, rx, &stop));
-        s.spawn(|| codex::run(stop.clone(), limits.clone(), &refresh_requested));
-        let forecast = cfg
-            .enabled
-            .then(|| s.spawn(|| forecast::run(cfg, &stop, &limits, &refresh_requested)));
-        device::run(latest.clone(), &stop, brightness, &controller);
+        let _guard = StopOnPanic(&stop);
+        // Keep filesystem access to the build volume off the render and USB threads.
+        let release = crate::release::Watcher::from_env().map(|mut watcher| {
+            eprintln!("Neo main running. Watching for release updates.");
+            let stop = &stop;
+            s.spawn(supervised(stop, move || {
+                while !stop.load(Ordering::Relaxed) {
+                    if watcher.replaced() {
+                        eprintln!("New Neo release detected. Restarting through launchd.");
+                        stop.store(true, Ordering::Relaxed);
+                        break;
+                    }
+                    thread::park_timeout(Duration::from_secs(1));
+                }
+            }))
+        });
+        if release.is_none() {
+            eprintln!("Neo main running. Press Ctrl-C to stop.");
+        }
+        let events = s.spawn(supervised(&stop, || calendar.run(&stop)));
+        let worker = s.spawn(supervised(&stop, || {
+            dashboard(
+                fonts,
+                latest.clone(),
+                limits.clone(),
+                &stop,
+                &controller,
+                &calendar,
+            )
+        }));
+        let cache = s.spawn(supervised(&stop, || claude::monitor(&stop, &limits)));
+        s.spawn(supervised(&stop, || teams::run(&controller, rx, &stop)));
+        s.spawn(supervised(&stop, || {
+            codex::run(stop.clone(), limits.clone(), &refresh_requested)
+        }));
+        let forecast = cfg.enabled.then(|| {
+            s.spawn(supervised(&stop, || {
+                forecast::run(cfg, &stop, &limits, &refresh_requested)
+            }))
+        });
+        let (apps, open) = Launcher::new(&stop);
+        s.spawn(supervised(&stop, open));
+        device::run(
+            latest.clone(),
+            &stop,
+            brightness,
+            &controller,
+            &calendar,
+            &apps,
+        );
+        drop(apps);
+        events.thread().unpark();
         worker.thread().unpark();
         cache.thread().unpark();
+        if let Some(worker) = release {
+            worker.thread().unpark();
+        }
         if let Some(worker) = forecast {
             worker.thread().unpark();
         }
     });
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn panicking_worker_stops_peers_before_scope_joins() {
+        let stop = AtomicBool::new(false);
+        thread::scope(|s| {
+            let failed = s.spawn(supervised(&stop, || panic!("simulated worker failure")));
+            let start = std::time::Instant::now();
+            while !stop.load(Ordering::Relaxed) && start.elapsed() < Duration::from_secs(2) {
+                thread::sleep(Duration::from_millis(5));
+            }
+            assert!(stop.load(Ordering::Relaxed));
+            assert!(failed.join().is_err());
+        });
+    }
+
+    #[test]
+    fn normal_optional_worker_exit_does_not_stop_dashboard() {
+        let stop = AtomicBool::new(false);
+        supervised(&stop, || {})();
+        assert!(!stop.load(Ordering::Relaxed));
+    }
 }
