@@ -15,7 +15,11 @@ use text::label;
 type Color = [u8; 3];
 const WHITE: Color = [255; 3];
 const BLACK: Color = [0; 3];
-pub const ORANGE: Color = [0xee, 0x44, 0x23];
+// Copper InfoBar and idle touch lights.
+const CLOCK_BACKGROUND: Color = [0x25, 0x1b, 0x17];
+const CLOCK_TIME: Color = [0xff, 0xaa, 0x79];
+const CLOCK_DATE: Color = [0xf0, 0xd7, 0xc8];
+pub const IDLE_LED: Color = [0xd8, 0x85, 0x5c];
 const HIGH_USAGE: f64 = 90.;
 pub type Keys = [Arc<RgbImage>; 8];
 static BLANK: LazyLock<Arc<RgbImage>> = LazyLock::new(|| Arc::new(key(BLACK)));
@@ -320,18 +324,13 @@ pub fn keys(
 }
 
 pub fn clock(fonts: &Fonts, time: NaiveDateTime) -> RgbImage {
-    let mut img = RgbImage::from_pixel(248, 58, Rgb(ORANGE));
-    for (x, y, px) in img.enumerate_pixels_mut() {
-        if !(3..245).contains(&x) || !(3..55).contains(&y) {
-            *px = Rgb([0xdf, 0xc7, 0xb4]);
-        }
-    }
+    let mut img = RgbImage::from_pixel(248, 58, Rgb(CLOCK_BACKGROUND));
     label(
         &mut img,
         &fonts.heavy,
         &time.format("%H:%M").to_string(),
         [12, 11, 115, 36],
-        BLACK,
+        CLOCK_TIME,
         false,
     );
     label(
@@ -339,7 +338,7 @@ pub fn clock(fonts: &Fonts, time: NaiveDateTime) -> RgbImage {
         &fonts.condensed,
         &time.format("%A").to_string(),
         [137, 10, 99, 17],
-        BLACK,
+        CLOCK_DATE,
         false,
     );
     label(
@@ -347,7 +346,7 @@ pub fn clock(fonts: &Fonts, time: NaiveDateTime) -> RgbImage {
         &fonts.condensed,
         &time.format("%d/%m/%Y").to_string(),
         [137, 31, 99, 16],
-        BLACK,
+        CLOCK_DATE,
         false,
     );
     img
@@ -511,12 +510,21 @@ mod tests {
         let before = clock(&FONTS, t - chrono::Duration::seconds(1));
         let after = clock(&FONTS, t);
         assert_eq!(after.dimensions(), (248, 58));
-        for (x, y, w, h) in [(12, 11, 115, 36), (137, 10, 99, 17), (137, 31, 99, 16)] {
+        let labels = [
+            (12, 11, 115, 36, CLOCK_TIME),
+            (137, 10, 99, 17, CLOCK_DATE),
+            (137, 31, 99, 16, CLOCK_DATE),
+        ];
+        for (x, y, w, h, color) in labels {
             let crop = |img: &RgbImage| image::imageops::crop_imm(img, x, y, w, h).to_image();
             assert_ne!(crop(&before), crop(&after));
-            assert!(crop(&after).pixels().any(|p| p.0 == BLACK));
+            assert!(crop(&after).pixels().any(|p| p.0 == color));
         }
-        assert!(after.enumerate_pixels().all(|(x, y, p)| p.0 != BLACK
-            || ((12..127).contains(&x) || (137..236).contains(&x)) && (10..47).contains(&y)));
+        assert!(after.enumerate_pixels().all(|(x, y, p)| {
+            p.0 == CLOCK_BACKGROUND
+                || labels.iter().any(|&(left, top, w, h, _)| {
+                    (left..left + w).contains(&x) && (top..top + h).contains(&y)
+                })
+        }));
     }
 }

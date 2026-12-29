@@ -2,7 +2,7 @@ mod calendar;
 use crate::{
     device,
     model::{Claude, Limits, Metrics, Window},
-    render::{self, Fonts, ORANGE},
+    render::{self, Fonts, IDLE_LED},
 };
 use anyhow::Result;
 use chrono::NaiveDate;
@@ -23,7 +23,7 @@ fn composite(keys: &render::Keys, lcd: &RgbImage, right: [u8; 3]) -> RgbImage {
         );
     }
     imageops::replace(&mut img, lcd, 93, 214);
-    for (x, color) in [(20, ORANGE), (354, right)] {
+    for (x, color) in [(20, IDLE_LED), (354, right)] {
         for j in 0..6 {
             for i in 0..60 {
                 img.put_pixel(x + i, 240 + j, Rgb(color));
@@ -94,7 +94,7 @@ pub fn export() -> Result<()> {
         key.save(output.join(format!("key-{i}.png")))?;
     }
     clock.save(output.join("infobar.png"))?;
-    let layout = composite(&keys, &clock, ORANGE);
+    let layout = composite(&keys, &clock, IDLE_LED);
     layout.save(output.join("composite.png"))?;
     imageops::resize(
         &layout,
@@ -106,7 +106,8 @@ pub fn export() -> Result<()> {
     for key in &mut keys {
         *key = device::proof(key, false)?.into();
     }
-    composite(&keys, &device::proof(&clock, true)?, ORANGE).save(output.join("jpeg-proof.png"))?;
+    composite(&keys, &device::proof(&clock, true)?, IDLE_LED)
+        .save(output.join("jpeg-proof.png"))?;
     // Inspect the longest labels and distinguish a missing observation from 0%.
     let mut extremes = Metrics::default();
     extremes.cpu.push(100.);
@@ -140,7 +141,7 @@ pub fn export() -> Result<()> {
     );
     keys[4] = render::microphone(&fonts, Inputs::Mixed).into();
     keys[5] = render::meeting(&fonts, &crate::calendar::View::NoAccess).into();
-    composite(&keys, &render::clock(&fonts, midnight), ORANGE)
+    composite(&keys, &render::clock(&fonts, midnight), IDLE_LED)
         .save(output.join("edge-cases.png"))?;
     let mut strip = RgbImage::from_pixel(520, 112, Rgb([38; 3]));
     for (i, (name, inputs)) in [

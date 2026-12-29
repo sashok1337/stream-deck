@@ -52,7 +52,7 @@ impl Fonts {
     }
 }
 
-// Measure ink rather than the line height, so tight black-on-orange type and
+// Measure ink rather than the line height, so the clock digits and
 // small labels use the same fitting rules. Reserve equal advances for digits.
 pub fn label(
     img: &mut RgbImage,

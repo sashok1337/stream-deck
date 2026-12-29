@@ -1,5 +1,5 @@
 use super::Config;
-use crate::{cache, render::ORANGE};
+use crate::{cache, render::IDLE_LED};
 use std::{
     io::{Read, Write},
     path::PathBuf,
@@ -33,7 +33,7 @@ impl Led {
 
     pub fn color(self, elapsed: f32) -> [u8; 3] {
         let color = match self {
-            Self::Default => ORANGE,
+            Self::Default => IDLE_LED,
             Self::Yellow => [243, 201, 105],
             Self::OrangePulse => [255, 138, 66],
             Self::GreenPulse | Self::Green => [52, 199, 89],

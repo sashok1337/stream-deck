@@ -312,6 +312,11 @@ fn led_boundaries_and_independent_switches() {
     ] {
         assert_eq!(Led::at(sec, &cfg), led);
     }
+    assert_eq!(Default.color(0.), [0xd8, 0x85, 0x5c]);
+    assert_eq!(Yellow.color(0.), [243, 201, 105]);
+    assert_eq!(OrangePulse.color(0.), [255, 138, 66]);
+    assert_eq!(GreenPulse.color(0.), [52, 199, 89]);
+    assert_eq!(Green.color(0.), GreenPulse.color(0.));
     assert_eq!(OrangePulse.color(0.), OrangePulse.color(4.));
     assert_ne!(GreenPulse.color(0.), GreenPulse.color(2.));
     let cfg = config(&[("LED_ENABLED", "0")]);

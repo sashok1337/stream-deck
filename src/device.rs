@@ -2,7 +2,7 @@ use crate::{
     calendar::{Led, Monitor, Target},
     input::{Buttons, Launcher, MeetingButton},
     notifications::Screens,
-    render::{Keys, ORANGE},
+    render::{IDLE_LED, Keys},
     teams::{Controller, MicTransition, Sample},
     teams_native,
 };
@@ -95,7 +95,7 @@ fn paint(deck: &StreamDeck, frame: &Frame, old: Option<&Frame>, brightness: u8) 
     if old.is_none() {
         // After sleep, reveal the complete frame in one brightness change.
         deck.set_brightness(brightness)?;
-        let [r, g, b] = ORANGE;
+        let [r, g, b] = IDLE_LED;
         deck.set_touchpoint_color(0, r, g, b)?;
     }
     Ok(())
@@ -116,7 +116,7 @@ impl RightLed {
             last: None,
             phase: Led::Default,
             since: now,
-            from: ORANGE,
+            from: IDLE_LED,
             next: now,
         }
     }
@@ -124,7 +124,7 @@ impl RightLed {
     fn update(&mut self, phase: Led, now: Instant) -> Option<[u8; 3]> {
         if self.phase != phase {
             self.since = now;
-            self.from = self.last.unwrap_or(ORANGE);
+            self.from = self.last.unwrap_or(IDLE_LED);
             self.phase = phase;
         } else if now < self.next {
             return None;
@@ -326,7 +326,7 @@ fn session(
                 Clear::Key(key) => deck.write_image(key, &blank)?,
                 Clear::Flush => deck.flush()?,
                 Clear::Led => {
-                    let [r, g, b] = ORANGE;
+                    let [r, g, b] = IDLE_LED;
                     deck.set_touchpoint_color(1, r, g, b)?;
                 }
                 Clear::Reminder => deck.write_lcd_fill(&blank_lcd)?,
