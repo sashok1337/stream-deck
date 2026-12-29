@@ -118,7 +118,13 @@ fn parse(input: impl Read, observed_ms: i64) -> Result<Claude> {
     })
 }
 
-fn merge(slot: &mut Option<Window>, incoming: Option<Window>, period: Period) {
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Source {
+    Helper,
+    Probe,
+}
+
+fn merge(slot: &mut Option<Window>, incoming: Option<Window>, period: Period, source: Source) {
     // Compare against the actual clock. Using the incoming timestamp here
     // would let a delayed writer displace a more recent observation.
     let now = Utc::now().timestamp();
@@ -132,7 +138,10 @@ fn merge(slot: &mut Option<Window>, incoming: Option<Window>, period: Period) {
     if slot.is_none_or(|old| {
         // The terminal displays reset times with minute precision. A newer
         // reading in the same minute can supplement an exact status-line time.
-        (new.reset >= old.reset
+        // The CLI reports the currently signed-in account. Its actual reset
+        // can move earlier or disappear on a switch. Helpers can finish late.
+        (source == Source::Probe
+            || new.reset >= old.reset
             || !old.current(new.observed_ms / 1000)
             || new
                 .reset
@@ -151,12 +160,22 @@ fn merge(slot: &mut Option<Window>, incoming: Option<Window>, period: Period) {
     }
 }
 
-fn merge_limits(dest: &mut Claude, incoming: Claude) {
-    merge(&mut dest.five_hour, incoming.five_hour, Period::Session);
-    merge(&mut dest.seven_day, incoming.seven_day, Period::Week);
+fn merge_limits(dest: &mut Claude, incoming: Claude, source: Source) {
+    merge(
+        &mut dest.five_hour,
+        incoming.five_hour,
+        Period::Session,
+        source,
+    );
+    merge(
+        &mut dest.seven_day,
+        incoming.seven_day,
+        Period::Week,
+        source,
+    );
 }
 
-fn save(dir: &Path, incoming: Claude) -> Result<()> {
+fn save(dir: &Path, incoming: Claude, source: Source) -> Result<()> {
     // Lock the directory, since atomic replacement changes the file's inode.
     let lock = cache::create_dir(dir)?;
     let start = Instant::now();
@@ -171,7 +190,7 @@ fn save(dir: &Path, incoming: Claude) -> Result<()> {
     }
     let old = load(dir).unwrap_or_default();
     let mut data = old;
-    merge_limits(&mut data, incoming);
+    merge_limits(&mut data, incoming, source);
     if data != old {
         // NamedTempFile creates a private 0600 file on Unix.
         let mut file = NamedTempFile::new_in(dir)?;
@@ -185,7 +204,8 @@ pub fn helper() -> Result<()> {
     let observed_ms = Utc::now().timestamp_millis();
     let incoming = parse(io::stdin().lock(), observed_ms)?;
     if incoming != Claude::default() {
-        save(&directory()?, incoming).map_err(|_| anyhow::anyhow!("cannot update Claude cache"))?;
+        save(&directory()?, incoming, Source::Helper)
+            .map_err(|_| anyhow::anyhow!("cannot update Claude cache"))?;
     }
     Ok(())
 }
@@ -204,7 +224,7 @@ fn next_probe(last: i64, data: Claude, retry_at: Option<i64>) -> i64 {
 }
 
 fn publish(limits: &Mutex<Limits>, data: Claude) {
-    merge_limits(&mut limits.lock().unwrap().claude, data);
+    merge_limits(&mut limits.lock().unwrap().claude, data, Source::Probe);
 }
 
 pub fn monitor(
@@ -248,7 +268,9 @@ pub fn monitor(
                     let fresh = probe.limits;
                     publish(limits, fresh);
                     if fresh != Claude::default()
-                        && directory().and_then(|dir| save(&dir, fresh)).is_err()
+                        && directory()
+                            .and_then(|dir| save(&dir, fresh, Source::Probe))
+                            .is_err()
                     {
                         eprintln!("Could not update private Claude cache. Using in-memory data.");
                     }
@@ -316,9 +338,14 @@ mod tests {
     #[test]
     fn terminal_readings_keep_the_precise_status_line_reset() {
         let mut slot = Window::new(1., 1259, 1_000_000);
-        merge(&mut slot, Window::new(2., 1200, 1_100_000), Period::Session);
+        merge(
+            &mut slot,
+            Window::new(2., 1200, 1_100_000),
+            Period::Session,
+            Source::Probe,
+        );
         assert_eq!(slot, Window::new(2., 1259, 1_100_000));
-        merge(&mut slot, None, Period::Session);
+        merge(&mut slot, None, Period::Session, Source::Helper);
         assert_eq!(slot, Window::new(2., 1259, 1_100_000));
     }
 
@@ -346,7 +373,7 @@ mod tests {
                 five_hour: Window::new(used, now / 1000 + 500, now),
                 seven_day: None,
             };
-            save(&dir, data).unwrap();
+            save(&dir, data, Source::Helper).unwrap();
             let size = dir.join(FILE).metadata().unwrap().len();
             assert_eq!(size, *previous_size.get_or_insert(size));
             assert_eq!(changed(&dir, &mut revision).unwrap(), Some(data));
@@ -403,9 +430,14 @@ mod tests {
         for period in [Period::Session, Period::Week] {
             let mut slot = Window::new(93., 30 * 86400, 100_000);
             let valid = Window::new(1., 3700, 101_000);
-            merge(&mut slot, valid, period);
+            merge(&mut slot, valid, period, Source::Helper);
             assert_eq!(slot, valid);
-            merge(&mut slot, Window::new(93., 30 * 86400, 102_000), period);
+            merge(
+                &mut slot,
+                Window::new(93., 30 * 86400, 102_000),
+                period,
+                Source::Helper,
+            );
             assert_eq!(slot, valid);
         }
     }
@@ -417,9 +449,9 @@ mod tests {
         let fresh = Window::new(2., now + 3500, now * 1000);
         for period in [Period::Session, Period::Week] {
             let mut slot = future;
-            merge(&mut slot, fresh, period);
+            merge(&mut slot, fresh, period, Source::Helper);
             assert_eq!(slot, fresh);
-            merge(&mut slot, future, period);
+            merge(&mut slot, future, period, Source::Helper);
             assert_eq!(slot, fresh);
         }
     }
@@ -428,13 +460,56 @@ mod tests {
     fn late_writers_cannot_regress_newer_limits() {
         let newest = Window::new(40., 200, 120_000);
         let mut slot = newest;
-        merge(&mut slot, Window::new(12., 200, 110_000), Period::Session);
-        merge(&mut slot, Window::new(99., 190, 130_000), Period::Session);
-        merge(&mut slot, Window::new(12., 200, 120_000), Period::Session);
-        merge(&mut slot, None, Period::Session);
+        merge(
+            &mut slot,
+            Window::new(12., 200, 110_000),
+            Period::Session,
+            Source::Helper,
+        );
+        merge(
+            &mut slot,
+            Window::new(99., 190, 130_000),
+            Period::Session,
+            Source::Helper,
+        );
+        merge(
+            &mut slot,
+            Window::new(12., 200, 120_000),
+            Period::Session,
+            Source::Helper,
+        );
+        merge(&mut slot, None, Period::Session, Source::Helper);
         assert_eq!(slot, newest);
-        merge(&mut slot, Window::new(0., 300, 220_000), Period::Session);
+        merge(
+            &mut slot,
+            Window::new(0., 300, 220_000),
+            Period::Session,
+            Source::Helper,
+        );
         assert_eq!(slot, Window::new(0., 300, 220_000));
+    }
+
+    #[test]
+    fn new_account_replaces_later_resets_in_memory_and_on_disk() {
+        let root = tempfile::tempdir().unwrap();
+        let dir = root.path().join("neo");
+        let now = Utc::now().timestamp();
+        let old = Claude {
+            five_hour: Window::new(80., now + 3600, (now - 10) * 1000),
+            seven_day: Window::new(90., now + 3 * 86400, (now - 10) * 1000),
+        };
+        let fresh = Claude {
+            five_hour: Some(Window::inactive_session(now * 1000)),
+            seven_day: Window::new(5., now + 86400, now * 1000),
+        };
+        let limits = Mutex::new(Limits::default());
+        for data in [old, fresh, old] {
+            save(&dir, data, Source::Probe).unwrap();
+            publish(&limits, data);
+        }
+        save(&dir, old, Source::Helper).unwrap();
+        assert_eq!(load(&dir).unwrap(), fresh);
+        assert_eq!(limits.lock().unwrap().claude, fresh);
     }
 
     #[test]
@@ -459,7 +534,7 @@ mod tests {
                 let (dir, barrier) = (&dir, &barrier);
                 scope.spawn(move || {
                     barrier.wait();
-                    save(dir, incoming).unwrap();
+                    save(dir, incoming, Source::Helper).unwrap();
                 });
             }
         });

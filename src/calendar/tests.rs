@@ -268,6 +268,7 @@ fn denied_store_cannot_expose_an_event_or_change_other_keys() {
             from: i64,
             to: i64,
             cfg: &Config,
+            _: &dyn Fn() -> bool,
         ) -> Result<(Vec<Calendar>, Agenda), Access> {
             assert_eq!((from, to), (NOW, NOW + cfg.fetch_seconds()));
             assert!(cfg.ids.is_empty());
@@ -275,7 +276,7 @@ fn denied_store_cannot_expose_an_event_or_change_other_keys() {
         }
     }
     let cfg = config(&[]);
-    let result = worker::query(&Denied, &cfg, NOW).map(|(_, a)| Arc::new(a));
+    let result = worker::query(&Denied, &cfg, NOW, &|| true).map(|(_, a)| Arc::new(a));
     let monitor = Monitor::with_config(Some(cfg));
     monitor.publish_for_test(result, NOW);
     let display = monitor.display(Local.timestamp_opt(NOW, 0).unwrap(), true);
@@ -309,6 +310,7 @@ fn prefetch_does_not_display_early_or_miss_a_full_day_reminder() {
             from: i64,
             to: i64,
             cfg: &Config,
+            _: &dyn Fn() -> bool,
         ) -> Result<(Vec<Calendar>, Agenda), Access> {
             let calendars = vec![Calendar {
                 id: "work".into(),
@@ -328,7 +330,7 @@ fn prefetch_does_not_display_early_or_miss_a_full_day_reminder() {
     }
     let cfg = config(&[("LOOKAHEAD_DAYS", "1"), ("REMINDER_MINUTES", "1440")]);
     let previous_poll = NOW - cfg.interval - 2 * worker::FETCH_GRACE;
-    let (_, a) = worker::query(&Fake, &cfg, previous_poll).unwrap();
+    let (_, a) = worker::query(&Fake, &cfg, previous_poll, &|| true).unwrap();
     assert_eq!(a.meetings.len(), 1);
     let (shown, next) = a.selection(NOW - 1, &cfg);
     assert!(shown.is_none() && next.is_none());
@@ -455,10 +457,42 @@ fn refresh_keeps_a_stable_action_but_rejects_replaced_links_and_disconnects() {
     };
     let first = show(MEET);
     assert!(first.same_action(&show(MEET)));
+    monitor.changed.store(true, Ordering::Release);
+    assert!(!monitor.current(&first, NOW));
+    assert!(matches!(
+        monitor
+            .display(Local.timestamp_opt(NOW, 0).unwrap(), false)
+            .view,
+        View::Refreshing
+    ));
     let replaced = show(TEAMS);
     assert!(!first.same_action(&replaced));
     assert!(!monitor.current(&first, NOW));
     monitor.disconnect();
     assert!(!monitor.current(&replaced, NOW));
     assert!(!replaced.same_action(&show(TEAMS)));
+}
+
+#[test]
+fn live_projection_covers_every_selection_until_next_poll() {
+    let cfg = config(&[
+        ("LOOKAHEAD_DAYS", "365"),
+        ("REFRESH_INTERVAL_SECONDS", "86400"),
+    ]);
+    let calendars = [Calendar {
+        id: "work".into(),
+        name: "Work".into(),
+        account: "Local".into(),
+        excluded: false,
+    }];
+    let mut projection = Projection::new(&calendars, &cfg, NOW, NOW + cfg.fetch_seconds());
+    let last = cfg.interval + 2 * worker::FETCH_GRACE;
+    for offset in [0, last, last + 1] {
+        projection.push(
+            event("event", "work", offset),
+            || links::extract(MEET),
+            String::new,
+        );
+        assert_eq!(projection.covers_next_poll(), offset > last);
+    }
 }

@@ -103,6 +103,7 @@ unsafe fn read<T: Copy>(id: u32, addr: &Address, out: &mut [T]) -> Option<()> {
 
 fn ids(id: u32, addr: Address) -> Option<Vec<u32>> {
     let mut bytes = 0;
+    // SAFETY: the address and writable size are live and no qualifier is required.
     if unsafe { AudioObjectGetPropertyDataSize(id, &addr, 0, ptr::null(), &mut bytes) } != 0
         || !bytes.is_multiple_of(4)
         || bytes > 65536
@@ -173,6 +174,7 @@ impl Control {
     fn inspect(device: u32, element: u32) -> Option<Self> {
         let addr = Address::mute(element);
         let mut writable = 0;
+        // SAFETY: the mute address and writable Boolean output live through the call.
         if unsafe { AudioObjectIsPropertySettable(device, &addr, &mut writable) } != 0
             || writable == 0
         {
@@ -236,12 +238,13 @@ impl Uid {
 }
 impl PartialEq for Uid {
     fn eq(&self, other: &Self) -> bool {
+        // SAFETY: both Uids own non-null CFString references for the comparison.
         unsafe { CFEqual(self.0, other.0) != 0 }
     }
 }
 impl Drop for Uid {
     fn drop(&mut self) {
-        // kAudioDevicePropertyDeviceUID transfers a retained reference.
+        // SAFETY: release the one retained reference transferred by the UID property.
         unsafe { CFRelease(self.0) }
     }
 }
@@ -624,6 +627,7 @@ mod tests {
         use core_foundation_sys::string::{CFStringCreateWithCString, kCFStringEncodingUTF8};
         let fake = |uid: &std::ffi::CStr| {
             let mut observed = snapshot(&[true], 0);
+            // SAFETY: uid is NUL-terminated and the created string is owned by Uid.
             let name = unsafe {
                 CFStringCreateWithCString(ptr::null(), uid.as_ptr(), kCFStringEncodingUTF8)
             };

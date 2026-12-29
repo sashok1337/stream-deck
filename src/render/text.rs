@@ -5,11 +5,12 @@ use image::{
     GrayImage, Luma, RgbImage,
     imageops::{self, FilterType},
 };
+use std::sync::Arc;
 
 pub struct Fonts {
-    pub bold: Font,
-    pub heavy: Font,
-    pub condensed: Font,
+    pub bold: Arc<Font>,
+    pub heavy: Arc<Font>,
+    pub condensed: Arc<Font>,
 }
 
 fn load(name: &str) -> Option<Font> {
@@ -35,11 +36,19 @@ impl Fonts {
                 .ok()
             })
             .context("No supported macOS fonts found")?;
-        Ok(Self {
-            heavy: load("Arial Black").unwrap_or_else(|| bold.clone()),
-            condensed: load("Arial Narrow Bold").unwrap_or_else(|| bold.clone()),
+        Ok(Self::with_faces(
+            Arc::new(bold),
+            load("Arial Black"),
+            load("Arial Narrow Bold"),
+        ))
+    }
+
+    fn with_faces(bold: Arc<Font>, heavy: Option<Font>, condensed: Option<Font>) -> Self {
+        Self {
+            heavy: heavy.map(Arc::new).unwrap_or_else(|| bold.clone()),
+            condensed: condensed.map(Arc::new).unwrap_or_else(|| bold.clone()),
             bold,
-        })
+        }
     }
 }
 
@@ -137,4 +146,12 @@ pub fn aligned(
     for (i, j, Luma([a])) in mask.enumerate_pixels() {
         blend(img.get_pixel_mut(ox + i, oy + j), color, *a as f32 / 255.);
     }
+}
+
+#[test]
+fn fallback_faces_share_the_parsed_font() {
+    let bold = Fonts::load().unwrap().bold;
+    let fonts = Fonts::with_faces(bold, None, None);
+    assert!(Arc::ptr_eq(&fonts.bold, &fonts.heavy));
+    assert!(Arc::ptr_eq(&fonts.bold, &fonts.condensed));
 }

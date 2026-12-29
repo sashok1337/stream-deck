@@ -128,8 +128,8 @@ fn run(cmd: CommandBuilder, stop: &AtomicBool, timeout: Duration) -> Result<Prob
         })
         .map_err(|_| anyhow::anyhow!("Claude PTY unavailable"))?;
     let fd = pty.master.as_raw_fd().context("Claude PTY unavailable")?;
-    // SAFETY: both reader and writer duplicate this live PTY descriptor.
     ensure!(
+        // SAFETY: the PTY master keeps this descriptor live throughout fcntl.
         unsafe { libc::fcntl(fd, libc::F_SETFL, libc::O_NONBLOCK) } != -1,
         "Claude PTY setup failed"
     );

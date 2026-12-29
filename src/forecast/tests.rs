@@ -282,3 +282,82 @@ fn stale_and_malformed_replies_do_not_overwrite_last_success() {
     );
     assert_eq!(std::fs::read(dir.join(CACHE)).unwrap(), saved);
 }
+
+#[test]
+fn unreadable_or_corrupt_reservation_blocks_requests_until_recovery() {
+    use std::{fs, os::unix::fs::symlink};
+    let root = tempfile::tempdir().unwrap();
+    let dir = root.path().join("neo");
+    let limits = Mutex::new(Limits::default());
+    let event = AtomicBool::new(false);
+    let next = poll(
+        &dir,
+        defaults(),
+        &limits,
+        &event,
+        || NOW,
+        || http::Outcome {
+            data: None,
+            retry_after: 3600,
+        },
+    )
+    .unwrap();
+    let path = dir.join(SCHEDULE);
+    let saved = fs::read(&path).unwrap();
+    let retry = || {
+        poll(
+            &dir,
+            defaults(),
+            &limits,
+            &event,
+            || NOW + 1000,
+            || panic!("early fetch"),
+        )
+    };
+    // O_NOFOLLOW produces an open error even under privileged test runners.
+    let original = dir.join("original");
+    fs::rename(&path, &original).unwrap();
+    symlink(&original, &path).unwrap();
+    assert!(retry().is_err());
+    assert!(path.is_symlink());
+    fs::rename(&original, &path).unwrap();
+    assert_eq!(fs::read(&path).unwrap(), saved);
+    fs::write(&path, b"{").unwrap();
+    assert!(retry().is_err());
+    fs::write(&path, saved).unwrap();
+    assert_eq!(retry().unwrap(), next);
+    assert_eq!(next, NOW + 3_600_000);
+}
+
+#[test]
+fn failed_final_writes_preserve_retry_after_in_memory() {
+    let root = tempfile::tempdir().unwrap();
+    for success in [true, false] {
+        let dir = root.path().join("neo");
+        let event = AtomicBool::new(false);
+        let limits = Mutex::new(Limits::default());
+        let next = poll(
+            &dir,
+            defaults(),
+            &limits,
+            &event,
+            || NOW,
+            || {
+                // Simulate losing the directory between reservation and commit.
+                std::fs::rename(&dir, root.path().join(success.to_string())).unwrap();
+                let data = if success {
+                    response(sample(NOW, NOW - 1000)).data
+                } else {
+                    None
+                };
+                http::Outcome {
+                    data,
+                    retry_after: 3600,
+                }
+            },
+        )
+        .unwrap();
+        assert_eq!(next, NOW + 3_600_000);
+        assert!(!event.load(Ordering::Relaxed));
+    }
+}

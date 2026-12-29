@@ -2,7 +2,7 @@ use crate::{
     calendar::{Led, Monitor, Target},
     input::{Buttons, Launcher, MeetingButton},
     render::{Keys, ORANGE},
-    teams::{Controller, Sample},
+    teams::{Controller, MicTransition, Sample},
     teams_native,
 };
 use anyhow::{Context, Result};
@@ -13,7 +13,6 @@ use elgato_streamdeck::{
 use image::RgbImage;
 use std::{
     sync::{Arc, Mutex, atomic::Ordering},
-    thread,
     time::{Duration, Instant, SystemTime},
 };
 
@@ -173,7 +172,7 @@ struct Reports<T> {
     buttons: Buttons,
     meeting: MeetingButton<T>,
     draining: bool,
-    changing_mic: bool,
+    mic: MicTransition,
     changing_meeting: bool,
 }
 
@@ -183,7 +182,7 @@ impl<T: Clone> Reports<T> {
             buttons: Buttons::default(),
             meeting: MeetingButton::new(),
             draining: true,
-            changing_mic: false,
+            mic: MicTransition::Stable,
             changing_meeting: false,
         }
     }
@@ -196,13 +195,13 @@ impl<T: Clone> Reports<T> {
     // HID reports have no timestamp. A down edge buffered during a paint
     // could refer to either tile. Suppress only new edges on changed actions
     // until an idle read. Keep any target already captured on key-down.
-    fn transition(&mut self, mic: bool, meeting: bool) {
-        self.changing_mic |= mic;
+    fn transition(&mut self, mic: MicTransition, meeting: bool) {
+        self.mic = self.mic.max(mic);
         self.changing_meeting |= meeting;
     }
 
     fn timeout(&self) -> Duration {
-        let ms = if self.changing_mic || self.changing_meeting {
+        let ms = if self.mic != MicTransition::Stable || self.changing_meeting {
             8
         } else if self.meeting.held() || self.draining {
             40
@@ -223,7 +222,7 @@ impl<T: Clone> Reports<T> {
         launch: impl FnMut(crate::input::App),
     ) -> (bool, Option<(T, bool)>) {
         if matches!(report, StreamDeckInput::NoData) {
-            self.changing_mic = false;
+            self.mic = MicTransition::Stable;
             self.changing_meeting = false;
         }
         if interrupted || self.draining {
@@ -244,7 +243,7 @@ impl<T: Clone> Reports<T> {
             self.meeting.suppress(down);
         }
         (
-            mic && !self.changing_mic,
+            mic && self.mic != MicTransition::Blocked,
             self.meeting.update(down, target, at),
         )
     }
@@ -303,7 +302,7 @@ fn session(
             if previous.as_ref().is_none_or(|p| !Arc::ptr_eq(&frame, p)) {
                 if let Some(old) = &previous {
                     reports.transition(
-                        frame.teams.reading != old.teams.reading,
+                        MicTransition::between(old.teams.reading, frame.teams.reading),
                         !frame.target.same_action(&old.target),
                     );
                 }
@@ -332,8 +331,8 @@ fn session(
             Instant::now(),
             |app| apps.request(app),
         );
-        if mic {
-            teams.press(frame.teams);
+        if mic && let Some(shown) = reports.mic.filter(frame.teams) {
+            teams.press(shown);
         }
         if let Some((target, long)) = meeting {
             calendar.launch(target, long, stop);
@@ -377,12 +376,14 @@ pub fn run(
                 previous = message;
                 delay = 1;
             }
-            for _ in 0..delay * 10 {
+            // No device activity to service. Keep the main run loop alive
+            // for workspace notifications, and wake immediately on shutdown.
+            for _ in 0..delay {
                 teams_native::pump();
+                activity.wait_for_retry(Duration::from_secs(1));
                 if stop.load(Ordering::Relaxed) {
                     return;
                 }
-                thread::sleep(Duration::from_millis(100));
             }
             delay = (2 * delay).min(8);
         }
@@ -392,7 +393,7 @@ pub fn run(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::atomic::AtomicBool;
+    use std::thread;
 
     #[test]
     fn queued_edges_during_paint_never_trigger_replacement_actions() {
@@ -406,9 +407,9 @@ mod tests {
         read(&mut reports, NoData, 1);
         for id in [2, 1] {
             let queued = keys(true);
-            reports.transition(true, true);
+            reports.transition(MicTransition::Blocked, true);
             // An unrelated repaint before the queue drains cannot rearm it.
-            reports.transition(false, false);
+            reports.transition(MicTransition::Stable, false);
             assert_eq!(read(&mut reports, queued, id), (false, None));
             assert_eq!(read(&mut reports, NoData, id), (false, None));
             assert_eq!(read(&mut reports, keys(true), id), (false, None));
@@ -423,6 +424,32 @@ mod tests {
     }
 
     #[test]
+    fn teams_only_repaint_preserves_one_local_mute_until_idle() {
+        use StreamDeckInput::{ButtonStateChange, NoData};
+        let mut before = Sample::default().reading;
+        before.inputs = crate::audio::State::Live;
+        before.state = crate::teams::State::Muted;
+        let mut after = before;
+        after.state = crate::teams::State::Live;
+        let mut r = Reports::new();
+        let press = || ButtonStateChange(vec![false, false, false, false, true]);
+        let read = |r: &mut Reports<()>, report| {
+            r.read(report, false, &(), Instant::now(), |_| panic!()).0
+        };
+        read(&mut r, NoData);
+        r.transition(MicTransition::between(before, after), false);
+        r.transition(MicTransition::Stable, false);
+        assert!(read(&mut r, press()));
+        assert_eq!(r.mic, MicTransition::LocalMute);
+        read(&mut r, NoData);
+        assert_eq!(r.mic, MicTransition::Stable);
+        assert!(!read(&mut r, press()));
+        r.transition(MicTransition::Blocked, false);
+        r.transition(MicTransition::LocalMute, false);
+        assert_eq!(r.mic, MicTransition::Blocked);
+    }
+
+    #[test]
     fn transition_preserves_holds_and_other_keys() {
         use StreamDeckInput::{ButtonStateChange, NoData};
         let mut r = Reports::new();
@@ -431,11 +458,11 @@ mod tests {
         let read =
             |r: &mut Reports<i32>, report, id| r.read(report, false, &id, start, |_| panic!());
         read(&mut r, NoData, 1);
-        r.transition(true, false);
+        r.transition(MicTransition::Blocked, false);
         assert_eq!(read(&mut r, keys(true, true), 1), (false, None));
         read(&mut r, NoData, 1);
         read(&mut r, keys(false, true), 1);
-        r.transition(false, true);
+        r.transition(MicTransition::Stable, true);
         assert_eq!(read(&mut r, keys(true, false), 2), (true, Some((1, false))));
         assert_eq!(read(&mut r, keys(false, true), 2), (false, None));
         assert_eq!(read(&mut r, keys(false, false), 2), (false, None));
@@ -532,8 +559,12 @@ mod tests {
             assert!(status.success());
             return;
         }
-        let stop = Arc::new(AtomicBool::new(false));
-        crate::live::install_shutdown_handler(&stop).unwrap();
+        let activity = Arc::new(crate::live::Activity::default());
+        crate::live::install_shutdown_handler(&activity).unwrap();
+        let parked = activity.clone();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let waiter = thread::spawn(move || tx.send(parked.wait()).unwrap());
+        assert!(rx.recv_timeout(Duration::from_millis(30)).is_err());
         let mut writes = Vec::new();
         {
             let _guard = StatusGuard {
@@ -545,11 +576,9 @@ mod tests {
             };
             // SAFETY: raise targets only the current process with a handled signal.
             assert_eq!(unsafe { libc::raise(libc::SIGTERM) }, 0);
-            let start = Instant::now();
-            while !stop.load(Ordering::Relaxed) && start.elapsed() < Duration::from_secs(2) {
-                thread::sleep(Duration::from_millis(5));
-            }
-            assert!(stop.load(Ordering::Relaxed));
+            assert_eq!(rx.recv_timeout(Duration::from_secs(2)).unwrap(), None);
+            waiter.join().unwrap();
+            assert!(activity.stop.load(Ordering::Relaxed));
         }
         assert_eq!(
             writes,

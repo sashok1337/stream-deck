@@ -59,6 +59,43 @@ struct Plan {
     toggle_teams: bool,
 }
 
+// Combine successive redraws by keeping the most restrictive transition
+// until the HID queue drains.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum MicTransition {
+    Stable,
+    LocalMute,
+    Blocked,
+}
+
+impl MicTransition {
+    pub fn between(old: Reading, new: Reading) -> Self {
+        if old == new {
+            Self::Stable
+        } else if old.devices == new.devices
+            && old.inputs == new.inputs
+            && new.plan().is_some_and(|p| p.mute)
+        {
+            Self::LocalMute
+        } else {
+            Self::Blocked
+        }
+    }
+
+    pub fn filter(self, mut shown: Sample) -> Option<Sample> {
+        match self {
+            Self::Stable => Some(shown),
+            Self::LocalMute if shown.reading.plan()?.mute => {
+                // Neither the old nor the new Teams control is authorized.
+                // Keep the HAL identity and timestamp for Gate::authorize.
+                shown.reading.state = State::Unknown;
+                Some(shown)
+            }
+            _ => None,
+        }
+    }
+}
+
 impl Reading {
     // The key shows Core Audio alone. Teams may follow the requested
     // direction, but must never reverse it or make an N/A key actionable.
@@ -93,12 +130,52 @@ impl Default for Sample {
     }
 }
 
+// Throttle background AX work only. Every unmute still collects a fresh
+// reading and native::toggle always validates the target again.
+#[derive(Default)]
+struct ScanSchedule {
+    retry: Option<(SystemTime, Duration)>,
+    failures: u8,
+    last: State,
+}
+
+impl ScanSchedule {
+    fn poll(&mut self, now: SystemTime, scan: impl FnOnce() -> State) -> State {
+        // Count sleep toward the cache lifetime and discard any reading
+        // sampled before a backward clock adjustment.
+        if self
+            .retry
+            .is_some_and(|(start, delay)| now.duration_since(start).is_ok_and(|age| age < delay))
+        {
+            return self.last;
+        }
+        let start = Instant::now();
+        let state = scan();
+        self.completed(state, now, start.elapsed());
+        state
+    }
+
+    fn completed(&mut self, state: State, start: SystemTime, elapsed: Duration) {
+        self.last = state;
+        self.retry = if state == State::Unknown {
+            self.failures = (self.failures + 1).min(5);
+            let delay = Duration::from_secs(1 << (self.failures - 1));
+            Some((start, elapsed + delay))
+        } else {
+            self.failures = 0;
+            // Keep a slow but successful result for at most 1.5 s from
+            // scan start. Continue sampling local inputs in the meantime.
+            (elapsed >= native::SCAN_BUDGET / 2).then_some((start, Duration::from_millis(1500)))
+        };
+    }
+}
+
 impl Sample {
-    fn collect(enabled: bool) -> Self {
+    fn collect(scan: impl FnOnce() -> State) -> Self {
         // Count time blocked in native calls, including a sleep mid-scan.
         let sampled = SystemTime::now();
         let reading = Reading {
-            state: native::state(enabled),
+            state: scan(),
             generation: native::generation(),
             inputs: audio::state(),
             devices: audio::generation(),
@@ -266,6 +343,7 @@ pub fn run(controller: &Controller, rx: Receiver<Press>, activity: &crate::live:
     let enabled = enabled();
     let mut gate = Gate::default();
     let mut previous = None;
+    let mut scans = ScanSchedule::default();
     while let Some(session) = activity.wait() {
         if previous.replace(session) != Some(session) {
             // No current sample exists yet. Forget any queued press, pending
@@ -274,8 +352,15 @@ pub fn run(controller: &Controller, rx: Receiver<Press>, activity: &crate::live:
             gate = Gate::default();
             audio::reset();
             native::reset();
+            scans = ScanSchedule::default();
         }
-        let actual = Sample::collect(enabled);
+        let actual = Sample::collect(|| {
+            if enabled {
+                scans.poll(SystemTime::now(), || native::state(true))
+            } else {
+                State::Unknown
+            }
+        });
         {
             let mut latest = controller.latest.lock().unwrap();
             if !activity.current(session) {
@@ -290,12 +375,13 @@ pub fn run(controller: &Controller, rx: Receiver<Press>, activity: &crate::live:
         if let Ok(press) = rx.recv_timeout(Duration::from_millis(delay))
             && activity.current(session)
         {
+            scans = ScanSchedule::default();
             let still_valid = || activity.current(session) && press.fresh(SystemTime::now());
             gate.dispatch(
                 controller,
                 press,
                 actual,
-                || Sample::collect(enabled),
+                || Sample::collect(|| native::state(enabled)),
                 |inputs, mute| still_valid() && audio::set(inputs, mute, still_valid),
                 |state| {
                     enabled
@@ -323,6 +409,88 @@ mod tests {
         Sample {
             reading,
             sampled: SystemTime::now(),
+        }
+    }
+
+    #[test]
+    fn ambiguous_redraw_can_only_mute_the_same_inputs() {
+        use MicTransition::*;
+        for inputs in [
+            Inputs::Live,
+            Inputs::Mixed,
+            Inputs::Muted,
+            Inputs::PartialMuted,
+        ] {
+            let old = Reading {
+                inputs,
+                ..reading(State::Muted)
+            };
+            assert_eq!(MicTransition::between(old, old), Stable);
+            let new = Reading { devices: 1, ..old };
+            assert_eq!(MicTransition::between(old, new), Blocked);
+            for new in [
+                Reading {
+                    state: State::Live,
+                    ..old
+                },
+                Reading {
+                    generation: 2,
+                    ..old
+                },
+            ] {
+                let mode = MicTransition::between(old, new);
+                let actual = sample(new);
+                if matches!(inputs, Inputs::Live | Inputs::Mixed) {
+                    assert_eq!(mode, LocalMute);
+                    let shown = mode.filter(actual).unwrap();
+                    let press = Press(shown, SystemTime::now());
+                    assert_eq!(
+                        Gate::default().authorize(press, actual, SystemTime::now()),
+                        Some(Plan {
+                            mute: true,
+                            toggle_teams: false
+                        })
+                    );
+                } else {
+                    assert_eq!(mode, Blocked);
+                    assert!(mode.filter(actual).is_none());
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn background_scans_back_off_and_recover() {
+        let start = SystemTime::now();
+        let mut scans = ScanSchedule::default();
+        for delay in [1, 2, 4, 8, 16, 16] {
+            scans.completed(State::Unknown, start, Duration::ZERO);
+            assert_eq!(scans.retry, Some((start, Duration::from_secs(delay))));
+            assert_eq!(
+                scans.poll(start, || panic!("unexpected AX call")),
+                State::Unknown
+            );
+        }
+        scans.completed(State::Live, start, native::SCAN_BUDGET);
+        assert_eq!(
+            scans.poll(start + Duration::from_secs(1), || panic!()),
+            State::Live
+        );
+        scans.completed(State::Muted, start, Duration::ZERO);
+        assert_eq!(scans.retry, None);
+        assert_eq!(scans.failures, 0);
+    }
+
+    #[test]
+    fn cached_teams_controls_expire_on_wake_or_clock_rollback() {
+        let start = SystemTime::now();
+        for now in [
+            start + Duration::from_secs(3600),
+            start - Duration::from_secs(1),
+        ] {
+            let mut scans = ScanSchedule::default();
+            scans.completed(State::Live, start, native::SCAN_BUDGET);
+            assert_eq!(scans.poll(now, || State::Closed), State::Closed);
         }
     }
 

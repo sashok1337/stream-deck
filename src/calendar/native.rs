@@ -151,6 +151,7 @@ impl Store {
         from: i64,
         to: i64,
         cfg: &Config,
+        live: Option<&dyn Fn() -> bool>,
     ) -> Result<(Vec<Calendar>, Agenda), Access> {
         require_access()?;
         // SAFETY: only calendars from this store are passed to its predicate.
@@ -176,6 +177,9 @@ impl Store {
             let selected = NSArray::from_retained_slice(&selected);
             let mut projection = Projection::new(&calendars, cfg, from, to);
             for window in windows(from, to) {
+                if live.is_some_and(|current| !current()) {
+                    return Err(Access::Unavailable);
+                }
                 // Release each native result set before materializing the next.
                 autoreleasepool(|_| -> Result<(), Access> {
                     let predicate = self
@@ -190,12 +194,18 @@ impl Store {
                     let rows: Option<Retained<NSArray<EKEvent>>> =
                         msg_send![&*self.events, eventsMatchingPredicate: &*predicate];
                     require_access()?;
+                    if live.is_some_and(|current| !current()) {
+                        return Err(Access::Unavailable);
+                    }
                     let rows = rows.ok_or(Access::Unavailable)?;
                     for row in rows.iter() {
                         project(&row, &mut projection, &window, from);
                     }
                     Ok(())
                 })?;
+                if live.is_some() && projection.covers_next_poll() {
+                    break;
+                }
             }
             require_access()?;
             let agenda = projection.finish();

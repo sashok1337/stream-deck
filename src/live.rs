@@ -45,7 +45,8 @@ impl Activity {
     }
 
     pub fn current(&self, session: u64) -> bool {
-        !self.stop.load(Ordering::Relaxed) && *self.generation.lock().unwrap() == session
+        let generation = self.generation.lock().unwrap();
+        !self.stop.load(Ordering::Relaxed) && *generation == session
     }
 
     pub fn wait(&self) -> Option<u64> {
@@ -54,15 +55,25 @@ impl Activity {
             if *generation % 2 == 1 {
                 return Some(*generation);
             }
-            // The signal handler only sets an atomic. Bound shutdown even
-            // when no other device or worker will signal this condition.
-            generation = self
-                .resumed
-                .wait_timeout(generation, Duration::from_millis(400))
-                .unwrap()
-                .0;
+            generation = self.resumed.wait(generation).unwrap();
         }
         None
+    }
+
+    // ctrlc runs its callback on a dedicated thread. Synchronize every stop
+    // path with wait() so a sleeper cannot miss the last notification.
+    pub fn shutdown(&self) {
+        let _guard = self.generation.lock().unwrap_or_else(|e| e.into_inner());
+        self.stop.store(true, Ordering::Relaxed);
+        self.resumed.notify_all();
+    }
+
+    pub fn wait_for_retry(&self, delay: Duration) {
+        let guard = self.generation.lock().unwrap();
+        let _result = self
+            .resumed
+            .wait_timeout_while(guard, delay, |_| !self.stop.load(Ordering::Relaxed))
+            .unwrap();
     }
 }
 
@@ -97,7 +108,7 @@ fn dashboard(
         let now = chrono::DateTime::<Local>::from(wall);
         // Skip deltas that span a sleep or the initial CPU baseline.
         system.refresh_cpu_usage();
-        system.refresh_memory();
+        system.refresh_memory_specifics(sysinfo::MemoryRefreshKind::nothing().with_ram());
         let interval = last.and_then(|prev| wall.duration_since(prev).ok());
         if interval.is_none_or(|d| d > Duration::from_secs(2)) {
             metrics = Metrics::default();
@@ -155,26 +166,26 @@ fn dashboard(
 
 // Scoped threads propagate their panics only after all threads exit. Signal
 // the others during unwinding so the USB loop and the joins can finish.
-struct StopOnPanic<'a>(&'a AtomicBool);
+struct StopOnPanic<'a>(&'a Activity);
 
 impl Drop for StopOnPanic<'_> {
     fn drop(&mut self) {
         if thread::panicking() {
-            self.0.store(true, Ordering::Relaxed);
+            self.0.shutdown();
         }
     }
 }
 
-fn supervised<'a>(stop: &'a AtomicBool, work: impl FnOnce() + Send + 'a) -> impl FnOnce() + 'a {
+fn supervised<'a>(activity: &'a Activity, work: impl FnOnce() + Send + 'a) -> impl FnOnce() + 'a {
     move || {
-        let _guard = StopOnPanic(stop);
+        let _guard = StopOnPanic(activity);
         work();
     }
 }
 
-pub(crate) fn install_shutdown_handler(stop: &Arc<AtomicBool>) -> Result<()> {
-    let signal = stop.clone();
-    ctrlc::set_handler(move || signal.store(true, Ordering::Relaxed))?;
+pub(crate) fn install_shutdown_handler(activity: &Arc<Activity>) -> Result<()> {
+    let signal = activity.clone();
+    ctrlc::set_handler(move || signal.shutdown())?;
     Ok(())
 }
 
@@ -185,9 +196,8 @@ pub fn run() -> Result<()> {
         .context("NEO_BRIGHTNESS must be 0–100")?;
     ensure!(brightness <= 100, "NEO_BRIGHTNESS must be 0–100");
     let fonts = Fonts::load()?;
-    let activity = Activity::default();
-    let stop = activity.stop.clone();
-    install_shutdown_handler(&stop)?;
+    let activity = Arc::new(Activity::default());
+    install_shutdown_handler(&activity)?;
     let cfg = forecast::Config::load()?;
     let initial = Limits {
         forecast: if cfg.enabled {
@@ -221,16 +231,16 @@ pub fn run() -> Result<()> {
         reminder: false,
     })));
     thread::scope(|s| {
-        let _guard = StopOnPanic(&stop);
+        let _guard = StopOnPanic(&activity);
         // Keep filesystem access to the build volume off the render and USB threads.
         let release = crate::release::Watcher::from_env().map(|mut watcher| {
             eprintln!("Neo main running. Watching for release updates.");
-            let stop = &stop;
-            s.spawn(supervised(stop, move || {
-                while !stop.load(Ordering::Relaxed) {
+            let activity = &activity;
+            s.spawn(supervised(activity, move || {
+                while !activity.stop.load(Ordering::Relaxed) {
                     if watcher.replaced() {
                         eprintln!("New Neo release detected. Restarting through launchd.");
-                        stop.store(true, Ordering::Relaxed);
+                        activity.shutdown();
                         break;
                     }
                     thread::park_timeout(Duration::from_secs(1));
@@ -240,8 +250,8 @@ pub fn run() -> Result<()> {
         if release.is_none() {
             eprintln!("Neo main running. Press Ctrl-C to stop.");
         }
-        let events = s.spawn(supervised(&stop, || calendar.run(&activity)));
-        let worker = s.spawn(supervised(&stop, || {
+        let events = s.spawn(supervised(&activity, || calendar.run(&activity)));
+        let worker = s.spawn(supervised(&activity, || {
             dashboard(
                 fonts,
                 latest.clone(),
@@ -251,20 +261,22 @@ pub fn run() -> Result<()> {
                 &calendar,
             )
         }));
-        let cache = s.spawn(supervised(&stop, || {
+        let cache = s.spawn(supervised(&activity, || {
             claude::monitor(&activity, &limits, &cli)
         }));
-        s.spawn(supervised(&stop, || teams::run(&controller, rx, &activity)));
-        s.spawn(supervised(&stop, || {
+        s.spawn(supervised(&activity, || {
+            teams::run(&controller, rx, &activity)
+        }));
+        s.spawn(supervised(&activity, || {
             codex::run(&activity, &limits, &refresh_requested, &cli)
         }));
         let forecast = cfg.enabled.then(|| {
-            s.spawn(supervised(&stop, || {
+            s.spawn(supervised(&activity, || {
                 forecast::run(cfg, &activity, &limits, &refresh_requested)
             }))
         });
-        let (apps, open) = Launcher::new(&stop);
-        s.spawn(supervised(&stop, open));
+        let (apps, open) = Launcher::new(&activity.stop);
+        s.spawn(supervised(&activity, open));
         device::run(
             latest.clone(),
             &activity,
@@ -303,7 +315,7 @@ mod tests {
         let guard = slot.0.lock().unwrap();
         thread::scope(|s| {
             let queued = s.spawn(|| slot.run(&activity, || panic!("late launch")));
-            activity.stop.store(true, Ordering::Relaxed);
+            activity.shutdown();
             drop(guard);
             assert!(queued.join().unwrap().is_none());
         });
@@ -328,29 +340,59 @@ mod tests {
         }
         thread::scope(|s| {
             let waiting = s.spawn(|| slot.run(&activity, || panic!("disconnected probe")));
-            activity.stop.store(true, Ordering::Relaxed);
+            activity.shutdown();
             assert!(waiting.join().unwrap().is_none());
         });
     }
 
     #[test]
     fn panicking_worker_stops_peers_before_scope_joins() {
-        let stop = AtomicBool::new(false);
+        let activity = Activity::default();
+        let stop = &activity.stop;
         thread::scope(|s| {
-            let failed = s.spawn(supervised(&stop, || panic!("simulated worker failure")));
+            let waiting = s.spawn(|| activity.wait());
+            let failed = s.spawn(supervised(&activity, || panic!("simulated worker failure")));
             let start = std::time::Instant::now();
             while !stop.load(Ordering::Relaxed) && start.elapsed() < Duration::from_secs(2) {
                 thread::sleep(Duration::from_millis(5));
             }
             assert!(stop.load(Ordering::Relaxed));
             assert!(failed.join().is_err());
+            assert_eq!(waiting.join().unwrap(), None);
+        });
+    }
+
+    #[test]
+    fn release_shutdown_wakes_all_disconnected_workers_and_usb_retry() {
+        let activity = Activity::default();
+        thread::scope(|s| {
+            let (tx, rx) = std::sync::mpsc::channel();
+            for _ in 0..6 {
+                let tx = tx.clone();
+                let a = &activity;
+                s.spawn(move || {
+                    assert!(a.wait().is_none());
+                    tx.send(()).unwrap();
+                });
+            }
+            let a = &activity;
+            s.spawn(move || {
+                a.wait_for_retry(Duration::from_secs(8));
+                tx.send(()).unwrap();
+            });
+            assert!(rx.recv_timeout(Duration::from_millis(40)).is_err());
+            activity.shutdown();
+            for _ in 0..7 {
+                rx.recv_timeout(Duration::from_secs(1)).unwrap();
+            }
         });
     }
 
     #[test]
     fn normal_optional_worker_exit_does_not_stop_dashboard() {
-        let stop = AtomicBool::new(false);
-        supervised(&stop, || {})();
+        let activity = Activity::default();
+        let stop = &activity.stop;
+        supervised(&activity, || {})();
         assert!(!stop.load(Ordering::Relaxed));
     }
 }

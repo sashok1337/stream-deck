@@ -125,8 +125,12 @@ fn poll(
     let _guard = cache::lock(dir)?;
     let now = clock();
     let old = cache::load::<Forecast>(dir, CACHE)
+        .ok()
+        .flatten()
         .filter(|o| o.last_reset_at <= o.generated_at && o.generated_at.timestamp_millis() <= now);
-    let mut schedule: Schedule = cache::load(dir, SCHEDULE).unwrap_or_default();
+    // Only a missing schedule is a first run. A read or decode failure
+    // must not erase a reservation made by an earlier process.
+    let mut schedule: Schedule = cache::load(dir, SCHEDULE)?.unwrap_or_default();
     let mut interval = cfg.interval.max(MIN_INTERVAL);
     if let Some(data) = old {
         interval = interval.max(data.refresh_interval_seconds.into());
@@ -161,7 +165,10 @@ fn poll(
             .max(MIN_INTERVAL)
             .max(data.refresh_interval_seconds.into());
         schedule.failures = 0;
-        cache::save(dir, CACHE, &data)?;
+        if cache::save(dir, CACHE, &data).is_err() {
+            new_reset = false;
+            eprintln!("Could not persist forecast. Keeping the reading in memory.");
+        }
         limits.lock().unwrap().forecast = data.reading(cfg.stale);
     } else {
         // Even a stale publication may specify a longer polling floor.
@@ -177,7 +184,11 @@ fn poll(
         reset.store(true, Ordering::Relaxed);
     }
     schedule.next_ms = done.saturating_add(millis(interval.max(outcome.retry_after)));
-    cache::save(dir, SCHEDULE, &schedule)?;
+    if cache::save(dir, SCHEDULE, &schedule).is_err() {
+        // The worker still needs to honor Retry-After even when the file
+        // system failed after the shorter pre-request reservation.
+        eprintln!("Could not persist forecast polling deadline. Keeping it in memory.");
+    }
     Ok(schedule.next_ms)
 }
 

@@ -177,6 +177,14 @@ impl<'a> Projection<'a> {
         }));
     }
 
+    // Windows arrive in chronological order with all ties in one batch.
+    // Once we have an eligible future event beyond this snapshot's maximum
+    // lifetime, a later window cannot change the active or next selection.
+    pub fn covers_next_poll(&self) -> bool {
+        let through = self.now + self.cfg.interval + 2 * super::worker::FETCH_GRACE;
+        self.agenda.meetings.iter().any(|m| m.start > through)
+    }
+
     pub fn finish(self) -> Agenda {
         let mut agenda = self.agenda;
         // Keep a joinable copy even when an unlinked copy has higher priority.

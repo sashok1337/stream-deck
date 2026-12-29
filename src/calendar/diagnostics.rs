@@ -53,10 +53,10 @@ pub fn diagnose(command: &str) -> Result<()> {
     }
     let now = Local::now().timestamp();
     let result = if command == "list" {
-        store.fetch(0, 0, &cfg)
+        store.fetch(0, 0, &cfg, None)
     } else {
         // Do not count the live worker's prefetched occurrences.
-        store.fetch(now, now + cfg.visible_seconds() + 1, &cfg)
+        store.fetch(now, now + cfg.visible_seconds() + 1, &cfg, None)
     };
     let (calendars, agenda) = match result {
         Err(err) => {

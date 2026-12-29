@@ -78,7 +78,8 @@ pub enum View {
 pub struct Monitor {
     cfg: Option<Config>,
     history: Mutex<History>,
-    agenda: Mutex<Snapshot>,
+    agenda: Arc<Mutex<Snapshot>>,
+    changed: Arc<AtomicBool>,
     woke: Arc<AtomicBool>,
 }
 
@@ -87,6 +88,8 @@ pub struct Monitor {
 #[derive(Default)]
 struct Snapshot {
     epoch: u64,
+    // Wake and reconnect bypass edit debouncing.
+    resumed_at: u64,
     last: Option<i64>,
     expires: i64,
     data: Option<Result<Arc<Agenda>, Access>>,
@@ -109,6 +112,11 @@ impl Snapshot {
     }
 
     fn invalidate(&mut self) {
+        self.edited();
+        self.resumed_at = self.epoch;
+    }
+
+    fn edited(&mut self) {
         self.epoch = self.epoch.wrapping_add(1);
         self.data = None;
     }
@@ -158,7 +166,8 @@ impl Monitor {
     fn with_config(cfg: Option<Config>) -> Self {
         Self {
             cfg,
-            agenda: Mutex::default(),
+            agenda: Arc::default(),
+            changed: Arc::default(),
             history: Mutex::default(),
             woke: Arc::default(),
         }
@@ -170,6 +179,11 @@ impl Monitor {
 
     fn snapshot(&self, stamp: i64) -> std::sync::MutexGuard<'_, Snapshot> {
         let mut snapshot = self.agenda.lock().unwrap();
+        // Consume edits under the same lock used to publish and authorize
+        // targets. Whichever observer arrives first invalidates old results.
+        if self.changed.swap(false, Ordering::AcqRel) {
+            snapshot.edited();
+        }
         snapshot.observe(stamp, self.woke.swap(false, Ordering::AcqRel));
         snapshot
     }

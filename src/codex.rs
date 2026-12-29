@@ -169,17 +169,29 @@ fn query(command: &mut Command, stop: &AtomicBool, timeout: Duration) -> Result<
 // backoff. Wall time handles sleep; a monotonic clock limits extra requests.
 struct Schedule {
     scheduled: i64,
+    interval: Duration,
     backing_off: bool,
     early: Option<Duration>,
 }
 
 impl Schedule {
+    fn new(now: i64, wait: i64, reset: Option<i64>, backing_off: bool) -> Self {
+        Self {
+            scheduled: (now + wait).min(reset.unwrap_or(i64::MAX)),
+            interval: Duration::from_secs(wait as u64),
+            backing_off,
+            early: None,
+        }
+    }
+
     fn due(&mut self, now: i64, elapsed: Duration, requested: bool) -> bool {
         if requested && !self.backing_off {
             self.early
                 .get_or_insert((elapsed + RESET_DEBOUNCE).max(RESET_COOLDOWN));
         }
-        now >= self.scheduled || self.early.is_some_and(|at| elapsed >= at)
+        now >= self.scheduled
+            || elapsed >= self.interval
+            || self.early.is_some_and(|at| elapsed >= at)
     }
 }
 
@@ -248,11 +260,7 @@ pub fn run(
             delay
         };
         let completed = Instant::now();
-        let mut schedule = Schedule {
-            scheduled: (now.timestamp() + wait).min(reset.unwrap_or(i64::MAX)),
-            backing_off: warned,
-            early: None,
-        };
+        let mut schedule = Schedule::new(now.timestamp(), wait, reset, warned);
         while activity.wait().is_some()
             && !schedule.due(
                 Utc::now().timestamp(),
@@ -274,12 +282,20 @@ mod tests {
     const OBS: i64 = 1_999_800_000_000;
 
     #[test]
+    fn clock_rollback_cannot_extend_normal_polling_or_retry_backoff() {
+        let start = 1_800_000_000;
+        for (wait, failed) in [(INTERVAL, false), (900, true)] {
+            let mut schedule = Schedule::new(start, wait, None, failed);
+            let wall = start - 3600 + wait;
+            let elapsed = Duration::from_secs(wait as u64);
+            assert!(!schedule.due(wall, elapsed - Duration::from_secs(1), false));
+            assert!(schedule.due(wall, elapsed, false));
+        }
+    }
+
+    #[test]
     fn global_reset_coalesces_and_observes_account_cooldown() {
-        let mut schedule = Schedule {
-            scheduled: 300,
-            backing_off: false,
-            early: None,
-        };
+        let mut schedule = Schedule::new(0, 300, None, false);
         assert!(!schedule.due(1, Duration::from_secs(1), true));
         assert!(!schedule.due(29, Duration::from_secs(29), true));
         assert!(schedule.due(30, Duration::from_secs(30), false));
@@ -292,26 +308,14 @@ mod tests {
 
     #[test]
     fn reset_never_bypasses_backoff_or_postpones_personal_expiry() {
-        let mut retry = Schedule {
-            scheduled: 900,
-            backing_off: true,
-            early: None,
-        };
+        let mut retry = Schedule::new(0, 900, None, true);
         assert!(!retry.due(100, Duration::from_secs(100), true));
         assert!(!retry.due(899, Duration::from_secs(899), false));
         assert!(retry.due(900, Duration::from_secs(900), false));
-        let mut expiry = Schedule {
-            scheduled: 10,
-            backing_off: false,
-            early: None,
-        };
+        let mut expiry = Schedule::new(0, INTERVAL, Some(10), false);
         assert!(!expiry.due(9, Duration::from_secs(9), true));
         assert!(expiry.due(10, Duration::from_secs(10), false));
-        let mut normal = Schedule {
-            scheduled: 300,
-            backing_off: false,
-            early: None,
-        };
+        let mut normal = Schedule::new(0, 300, None, false);
         assert!(!normal.due(299, Duration::from_secs(299), false));
         assert!(normal.due(301, Duration::from_secs(15), false));
     }

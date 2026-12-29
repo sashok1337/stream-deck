@@ -38,6 +38,7 @@ unsafe extern "C" {
 
 // AppKit updates running application snapshots on the main run loop.
 pub fn pump() {
+    // SAFETY: the default mode is a system constant. Zero seconds runs one pass.
     autoreleasepool(|_| unsafe {
         CFRunLoopRunInMode(kCFRunLoopDefaultMode, 0., 0);
     });
@@ -67,8 +68,8 @@ fn teams_pid() -> Result<Option<i32>, ()> {
 }
 
 fn text(value: CFTypeRef) -> Option<String> {
-    // SAFETY: callers own/borrow a CF object for this entire conversion.
     let mut buffer = [0; 512];
+    // SAFETY: callers keep the CF object alive. Check its type before conversion.
     unsafe {
         if value.is_null()
             || CFGetTypeID(value) != CFStringGetTypeID()
@@ -93,11 +94,13 @@ fn text(value: CFTypeRef) -> Option<String> {
 struct Owned(CFTypeRef);
 impl Drop for Owned {
     fn drop(&mut self) {
+        // SAFETY: Owned holds a non-null +1 reference released exactly once.
         unsafe { CFRelease(self.0) }
     }
 }
 impl Owned {
     fn name(key: &CStr) -> Self {
+        // SAFETY: key is NUL-terminated and borrowed for the duration of the copy.
         let string =
             unsafe { CFStringCreateWithCString(ptr::null(), key.as_ptr(), kCFStringEncodingUTF8) };
         assert!(!string.is_null());
@@ -249,6 +252,7 @@ struct Target {
 impl Target {
     fn same_control(&self, other: &Self) -> bool {
         self.pid == other.pid
+            // SAFETY: both Targets retain their AX elements for the entire comparison.
             && unsafe {
                 CFEqual(self.window.0, other.window.0) != 0 && CFEqual(self.mic.0, other.mic.0) != 0
             }
@@ -261,11 +265,17 @@ impl Target {
 
 pub const SCAN_BUDGET: Duration = Duration::from_millis(650);
 
+fn trusted() -> bool {
+    // SAFETY: the status-only AX trust query takes no arguments.
+    unsafe { AXIsProcessTrusted() != 0 }
+}
+
 fn scan(pid: i32) -> Result<Option<Target>, ()> {
     // No AX operations unless opted in and the app is running.
-    if unsafe { AXIsProcessTrusted() } == 0 {
+    if !trusted() {
         return Err(());
     }
+    // SAFETY: pid is a running application ID. Check the created reference before use.
     let app = unsafe { AXUIElementCreateApplication(pid) };
     if app.is_null() {
         return Err(());
@@ -275,16 +285,19 @@ fn scan(pid: i32) -> Result<Option<Target>, ()> {
     let mut budget = 1200;
     let mut target = None;
     let mut saw_web_area = false;
+    // SAFETY: app owns the AX application reference and the timeout is positive.
     if unsafe { AXUIElementSetMessagingTimeout(app.0, 0.08) } != 0 {
         return Err(());
     }
     for window in app.children(c"AXWindows")? {
+        // SAFETY: window owns a checked AX element. The stack owns this extra retain.
         let mut stack = vec![Owned(unsafe { CFRetain(window.0) })];
         let mut leave = false;
         let mut candidate = None;
         while let Some(node) = stack.pop() {
             if budget == 0
                 || Instant::now() >= deadline
+                // SAFETY: the stack only contains retained, type-checked AX elements.
                 || unsafe { AXUIElementSetMessagingTimeout(node.0, 0.08) } != 0
             {
                 return Err(());
@@ -351,9 +364,7 @@ pub fn diagnose(enabled: bool) {
         State::Muted => "verified meeting, muted",
         State::Unknown if pid.is_err() => "ambiguous process",
         State::Unknown if !enabled => "running, sync disabled (NEO_TEAMS_AX=1 to enable)",
-        State::Unknown if unsafe { AXIsProcessTrusted() } == 0 => {
-            "running, Accessibility permission missing"
-        }
+        State::Unknown if !trusted() => "running, Accessibility permission missing",
         State::Unknown => "running, meeting controls could not be verified",
     };
     println!("Teams: {status}");
@@ -426,6 +437,7 @@ pub fn toggle(expected: State, still_valid: impl FnOnce() -> bool) -> bool {
     }
     LAST.set(Some(last));
     let press = Owned::name(c"AXPress");
+    // SAFETY: now and press retain the verified AX control and action string.
     unsafe { AXUIElementPerformAction(now.mic.0, press.0.cast()) == 0 }
 }
 

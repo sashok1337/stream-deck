@@ -30,22 +30,25 @@ pub(super) fn lock(dir: &Path) -> Result<Guard> {
     Ok(Guard(file))
 }
 
-pub(super) fn load<T: DeserializeOwned>(dir: &Path, name: &str) -> Option<T> {
-    let file = File::options()
+pub(super) fn load<T: DeserializeOwned>(dir: &Path, name: &str) -> Result<Option<T>> {
+    let file = match File::options()
         .read(true)
         .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
         .open(dir.join(name))
-        .ok()?;
-    let meta = file.metadata().ok()?;
-    if !meta.is_file() || meta.len() > MAX_CACHE {
-        return None;
-    }
+    {
+        Ok(file) => file,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(e.into()),
+    };
+    let meta = file.metadata()?;
+    ensure!(
+        meta.is_file() && meta.len() <= MAX_CACHE,
+        "invalid forecast cache"
+    );
     let mut bytes = Vec::with_capacity(meta.len() as usize);
-    file.take(MAX_CACHE + 1).read_to_end(&mut bytes).ok()?;
-    if bytes.len() as u64 > MAX_CACHE {
-        return None;
-    }
-    serde_json::from_slice(&bytes).ok()
+    file.take(MAX_CACHE + 1).read_to_end(&mut bytes)?;
+    ensure!(bytes.len() as u64 <= MAX_CACHE, "oversized forecast cache");
+    Ok(Some(serde_json::from_slice(&bytes)?))
 }
 
 pub(super) fn save(dir: &Path, name: &str, value: &impl Serialize) -> Result<()> {
@@ -66,9 +69,9 @@ mod tests {
         let mut bytes = vec![b' '; MAX_CACHE as usize];
         bytes[0] = b'1';
         std::fs::write(&path, &bytes).unwrap();
-        assert_eq!(load::<u8>(dir.path(), "forecast.json"), Some(1));
+        assert_eq!(load::<u8>(dir.path(), "forecast.json").unwrap(), Some(1));
         bytes.push(b' ');
         std::fs::write(path, bytes).unwrap();
-        assert_eq!(load::<u8>(dir.path(), "forecast.json"), None);
+        assert!(load::<u8>(dir.path(), "forecast.json").is_err());
     }
 }
